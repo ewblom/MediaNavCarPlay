@@ -1,0 +1,10 @@
+__pycache__/
+**/build/
+buildkit/
+NK.BIN
+*.bin
+*.exe
+*.dll
+*.zip
+*_report.txt
+*.bmp

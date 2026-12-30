@@ -1,0 +1,41 @@
+# Builds MediaNavCarPlay.zip and puts it on the page Releases. Starts when a tag such as v1.0.0 is pushed.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      # always these versions, so that the same source gives the same programs
+      - name: Get the tools
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal
+          rustup default 1.99.1
+          curl -sSfLo llvm.tar.zst https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/clang%2Bllvm-23.1.7-x86_64-pc-windows-msvc.tar.zst
+          curl -sSfLo mbedtls.tar.bz2 https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.8/mbedtls-3.6.8.tar.bz2
+          echo "525654af41500b4ead89a02f1657d23fc1351ffb3950a936155fd19bf77c5322 *llvm.tar.zst" | sha256sum -c
+          echo "bc54b818e87f49c0b3281dd85d24adaede0e63b4e822e3fbd49c005a38b9595b *mbedtls.tar.bz2" | sha256sum -c
+          mkdir -p buildkit/llvm buildkit/mbedtls
+          zstd -dc --long=30 llvm.tar.zst | tar -x -C buildkit/llvm --strip-components=1 --wildcards '*/bin/clang.exe' '*/lib/clang/*/include/*'
+          tar -xjf mbedtls.tar.bz2 -C buildkit/mbedtls --strip-components=1
+      - name: Build the zip
+        run: |
+          python make_stick.py zip
+          sha256sum MediaNavCarPlay.zip cplay/build/cplay.dll cpsess/build/cplive.exe
+      - name: Put it on the page Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" MediaNavCarPlay.zip --verify-tag --title "MediaNavCarPlay ${GITHUB_REF_NAME#v}" \
+            --notes "Unpack MediaNavCarPlay.zip on a USB stick and follow README.txt. Experimental, and at your own risk: install and try it only while parked."
