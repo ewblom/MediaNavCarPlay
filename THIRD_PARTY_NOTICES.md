@@ -22,7 +22,7 @@ No code of these projects is included.
 - [window-ce-mips-carplay-starter](https://github.com/cluth17/window-ce-mips-carplay-starter) (MIT): how to build programs for Windows CE on MIPS with LLVM, and proof that this processor can decode the video of CarPlay in time. Our first versions used its linker, headers and decoder. The present ones are our own
 - [MediaNav-to-Evolution-Upgrade](https://github.com/m-a-x-s-e-e-l-i-g/MediaNav-to-Evolution-Upgrade): how the software of the Media Nav works
 - [AllPlay](https://github.com/UnmetDecade/AllPlay), [SyncPlay](https://github.com/dcibabyyy/SyncPlay), [ChairPlay](https://github.com/NumberOneBot/ChairPlay), [entry-carplay](https://github.com/deathwalker80/entry-carplay) and [Entrynav2-wired-carplay-no-wifi-port](https://github.com/zukica/Entrynav2-wired-carplay-no-wifi-port): other CarPlay receivers
-- [medianav-android-auto](https://github.com/EllieCZSK/medianav-android-auto) (MIT): what the video hardware of the unit can do
+- [medianav-android-auto](https://github.com/EllieCZSK/medianav-android-auto) (MIT): what the video hardware of the unit can do, and that its USB chip can be borrowed from the factory software
 - [usbmuxd and libimobiledevice](https://libimobiledevice.org): the connection to the iPhone over USB
 - [node-CarPlay](https://github.com/rhysmorgan134/node-CarPlay) and [pycarplay](https://github.com/electric-monk/pycarplay): early CarPlay research
 - Linux: the USB hardware and the display of the Alchemy processor

@@ -107,6 +107,8 @@
 1182 ExtEscape
 1186 GetThreadTimes
 1419 InSendMessage
+1486 AllocPhysMem
+1487 FreePhysMem
 1495 SendMessageTimeout
 1601 CeGenRandom
 1765 CacheRangeFlush

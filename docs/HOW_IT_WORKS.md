@@ -6,7 +6,7 @@ CarPlay is a session between an iPhone and a car. The iPhone draws the screen, s
 
 ```mermaid
 flowchart LR
-    iPhone <-->|USB cable| USB[USB stack of the unit]
+    iPhone <-->|USB cable| USB[USB chip]
     subgraph unit [Head unit]
         USB <--> D["cplay.dll<br/>our driver"]
         D <--> P["cplive.exe<br/>our program"]
@@ -19,7 +19,7 @@ flowchart LR
     end
 ```
 
-- **`cplay.dll`** joins the USB stack that the unit already has, and hands the iPhone's data to our program. It knows one version of that stack and refuses any other.
+- **`cplay.dll`** borrows the USB chip from the software of the unit while the socket is empty or an iPhone is in it, and hands the iPhone's data to our program. For anything else, such as a USB stick, the unit gets the chip back at once.
 - **`cplive.exe`** does everything else: network, encryption, picture, sound, touch and buttons.
 - **The sign-in chip** is the one the factory built in for iPod support. It proves to the iPhone that it talks to a real accessory. Its secret never leaves the chip.
 
@@ -148,7 +148,7 @@ Neither file exists on a normal unit or stick. The unit only checks the name, an
 flowchart TD
     S[USB stick plugged in] --> L{"ULC2_recovery.exe<br/>on the stick?"}
     L -->|yes| B["Our window over the menu<br/>Install, Uninstall, Close"]
-    B -->|Install| C["Check the software version,<br/>make keys, copy, read back"] --> R["CarPlay runs,<br/>and starts with the unit"]
+    B -->|Install| C["Check the hardware,<br/>make keys, copy, read back"] --> R["CarPlay runs,<br/>and starts with the unit"]
     B -->|Uninstall| X[Delete exactly what was added]
 ```
 

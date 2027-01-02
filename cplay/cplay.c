@@ -1,412 +1,98 @@
-// cplay.dll: gives a normal program the raw USB pipes of an iPhone in CarPlay mode (usbmux and NCM).
+// cplay.dll: gives a normal program the raw USB pipes of an iPhone in CarPlay mode (usbmux and NCM), see cplay.h.
 //
-// Runs in the kernel. It joins the unit's own USB stack (Jungo USBware.dll) through the stack's internal functions,
-// exactly as the factory class drivers do. The addresses fit ONE build of USBware.dll, so Init first compares the whole
-// code section with that build and refuses everything else. It writes nothing to the registry or to storage. Removing
-// it hands the iPhone back.
+// It controls the USB chip itself (ehci.c) and needs no address inside the unit's own USB software, so it does not
+// depend on the version of that.
 //
-// Rules of the stack:
-// - It has one global lock, not recursive. match/attach/detach/done are called with it held. Our own entry points
-//   take it.
-// - Synchronous requests AND usb_stop release the lock while they wait, so state can change across them.
-// - Transfers complete on a thread of the stack: buffers must be kernel memory, never a program's pointer.
-// - Program memory is only touched without the lock, so that a bad pointer cannot leave USB blocked.
+// - A socket without anything in it: we borrow the chip and wait for the iPhone.
+// - Something else is plugged in: the chip goes back at once, and the unit's software finds it as newly plugged in.
+// - Something was there first: it is asked at its own address what it is. Only an iPhone is taken over.
+//
+// Rules: `turn` is held for everything that changes the connection, chip.lock only for a moment. Program memory is only
+// touched without a lock.
 //
 // Copyright (c) 2026 ewblom. Licence: GPL-3.0, see the file LICENSE. Sources of others: THIRD_PARTY_NOTICES.md.
 
 #include "cplay.h"
 #include "usbware_id.h"
+#include "ehci.c"
+#define REPORT_SIZE CPL_TEXT_MAX
+#include "report.h"
 
-// ---- USBware.dll 3.5.14.82 ------------------------------------------------------------------------------------------
-typedef struct Node Node;
-typedef struct Dev Dev;
-typedef struct Pipe Pipe;
-typedef struct Drv Drv;
+#define E_INVALID 87
+#define E_SMALL   122
+#define E_IN_USE  170
+#define E_VERSION 1150
+#define E_GONE    1167
+#define E_IO      1117
+#define E_TIME    1460
 
-// only the beginning
-struct Node {
-    Drv *drv;
-    u32 r4;
-    Node *next; // of the same driver
-};
-
-struct Drv {
-    const void *methods;
-    u32 bus;
-    const char *name;
-    u32 rc;
-    Drv *next, **prev;
-    Node *nodes;
-};
-
-typedef struct {
-    void *va;
-    u32 phys;
-    void *mbuf;
-} Xbuf;
-
-typedef struct Xfer {
-    Pipe *pipe;
-    void *priv;
-    void *dma;
-    Xbuf *buf;
-    u32 len, actual;
-    u16 flags, pad;
-    u32 timeout, status;
-} Xfer;
-
-// 0x28 bytes
-typedef struct {
-    Dev *dev;
-    u32 r4;
-    const u8 *desc;
-    u32 index, r10;
-    void *eps;
-    u32 r18;
-    Pipe *pipes;
-    u32 r20, r24;
-} Iface;
-
-typedef struct {
-    u32 how;
-    i32 config, iface;
-    u32 vid, pid, rev;
-    Dev *dev;
-    Iface *ifc;
-    u32 r20, r24, r28;
-    i32 r2c;
-} Ivars;
-
-typedef struct {
-    void *match, *attach, *detach, *suspend, *resume, *bus, *added, *removed, *end;
-} Methods;
-
-typedef void (*Done)(Xfer *, void *priv, u32 status);
-
-#define FN(a, ret, ...) ((ret (*)(__VA_ARGS__))(a))
-#define usb_register    FN(0xC09BF520, u32, u32 bus, const Methods *, const char *name, u32 priv, Drv **)
-#define usb_unregister  FN(0xC09BEEE0, u32, Drv *)
-#define usb_offer_again FN(0xC09BF808, u32, Node *) // takes a device from its driver and offers it to all of them
-#define usb_lock        FN(0xC09BAA4C, u32, void)
-#define usb_unlock      FN(0xC09BAA6C, u32, void)
-#define usb_request     FN(0xC09C2FB0, u32, Dev *, const u8 *setup, void *buf)
-#define usb_config      FN(0xC09D2B10, u32, Dev *, u32 index, u32 msg)
-#define usb_alternate   FN(0xC09C3084, u32, Iface *, u32 alt)
-#define usb_open        FN(0xC09C2498, u32, Iface *, u32 ep, u32 flags, Pipe **)
-#define usb_stop        FN(0xC09C33B4, u32, Pipe *)
-#define usb_close       FN(0xC09C178C, u32, Pipe *)
-#define usb_sleep       FN(0xC09B6EF4, u32, u32 ms) // releases the lock meanwhile
-#define usb_alloc       FN(0xC09C1CD0, Xfer *, Dev *)
-#define usb_fill        FN(0xC09C1E7C, void, Xfer *, Pipe *, void *priv, Xbuf *, u32 len, u32 flags, u32 timeout, Done)
-#define usb_submit      FN(0xC09C2648, u32, Xfer *)
-#define usb_free        FN(0xC09C1DB0, void, Xfer *)
-// handle of the global lock, 0 until the stack has started
-#define STACK_LOCK         (*(volatile u32 *)0xC0AF4C4C)
-#define STACK_FIRST        (*(Drv *volatile *)0xC0AF4C60) // the drivers
-#define STACK_DRIVERS      (*(volatile u32 *)0xC0AF4C64)  // end of the driver list, same
-#define dev_configs(d)     (((const u8 *)(d))[0x51])
-#define dev_ifaces(d)      (*(Iface **)((u8 *)(d) + 0x3C))
-#define dev_config_desc(d) (*(const u8 **)((u8 *)(d) + 0x54))
-// method of the controller driver
-#define pipe_reset_toggle(p) (*(void (**)(Pipe *))(*(u8 **)((u8 *)(p) + 0x30) + 0x10))(p)
-#define node_ivars(n) (*(Ivars **)((u8 *)(n) + 0x24) ? *(Ivars **)((u8 *)(n) + 0x24) : *(Ivars **)((u8 *)(n) + 0x20))
-
-#define U_OK          0
-#define U_IN_PROGRESS 2
-#define U_CANCELLED   0x13
-#define U_STALLED     0x11
-#define SHORT_OK      4
-#define PRIORITY      0x11 // the factory iPod driver answers 0x10
-// the stack gives up a write after this many ms. The network may be closed for long, and then only the newest packets
-// matter
-#define TX_LIMIT(pipe) ((pipe) == CPL_MUX ? 5000u : 1000u)
-#define NETWORKS       1 // the second one stays in alternate setting 0, as in the projects that work
-#define SWITCH_TRIES   3
-
-// ---- state ----------------------------------------------------------------------------------------------------------
-#define RX_SLOTS 2
-
-enum {
-    FREE,
-    BUSY,
-    FULL
-};
-
-typedef struct {
-    Xfer *x;
-    Xbuf b;
-    u32 state, status, len;
-} Slot;
-
-typedef struct {
-    Pipe *in, *out;
-    Slot rx[RX_SLOTS], tx;
-    u32 head, in_ep, out_ep;
-    HANDLE rx_event, tx_event;
-    i32 reading, writing; // one reader and one writer per pipe
-} Chan;
+#define TICK_MS      20u
+#define START_MS     10000u // when the car starts, the unit's own software may need a moment
+#define QUIET_MS     2000u  // the unit's software is done with what was plugged in or out
+#define STEADY_MS    100u
+#define SWITCH_TRIES 3
+#define CHANGES      40u // of the sockets in the notes
+#define SILENT_TRIES 3
+#define TX_LIMIT(p)  ((p) == CPL_MUX ? 5000u : 1000u)
+#define SPIN_US      150u // most packets are gone by then, and Sleep takes much longer
+#define OUR_ADDRESS  1u
 
 static struct {
-    Drv *drv;
-    Node *node;
-    Dev *dev;
-    HMODULE usbware;
-    u8 *mem;
-    Chan ch[CPL_PIPES];
-    // the interrupt pipe on which the iPhone reports the state of the network
-    Pipe *bell;
-    Slot note;
-    CplNotes log;
-    u32 full, closing, attaching, restarting, taking;
-    i32 users;
+    CRITICAL_SECTION turn;
+    HANDLE thread;
+    HINSTANCE dll;
+    u32 full, closing, phone;
+    u32 was, since, judged; // the sockets while the unit's software has the chip
+    u32 changes;            // of the sockets, in the notes
+    u32 refused, silent;    // so many times in a row the device did not answer
+    i32 users, reading[CPL_PIPES], writing[CPL_PIPES];
+    u32 in_ep[CPL_PIPES], out_ep[CPL_PIPES], bell_size;
+    u32 slow_writes, read_errors, write_errors;
+    LARGE second;
+    u8 config[1024];
+    char given[CPL_TEXT_MAX]; // the notes on their way to the program
     CplStatus st;
-} sound;
+    CplNotes log;
+} usb;
 
-static void wake(void) {
+// ---- what happened, for the report of the program -------------------------------------------------------------------
+static void note(const char *s) {
+    rpt_u(GetTickCount());
+    rpt_c(' ');
+    rpt_s(s);
+}
+
+static void note_x(const char *s, u32 v) {
+    rpt_s(s);
+    rpt_x(v);
+}
+
+static void note_u(const char *s, u32 v) {
+    rpt_s(s);
+    rpt_u(v);
+}
+
+static void note_ports(void) {
     u32 i;
-    for (i = 0; i < CPL_PIPES; ++i) {
-        SetEvent(sound.ch[i].rx_event);
-        SetEvent(sound.ch[i].tx_event);
+    for (i = 0; i < chip.ports; ++i) {
+        note_x(" socket ", port_state(i));
     }
+    rpt_nl();
 }
 
-// ---- transfers ------------------------------------------------------------------------------------------------------
-static void rx_done(Xfer *x, void *priv, u32 status) {
-    Slot *s = priv;
-    Chan *c = &sound.ch[((u8 *)s - (u8 *)sound.ch) / sizeof(Chan)];
-    s->status = status;
-    s->len = x->actual;
-    s->state = FULL;
-    SetEvent(c->rx_event);
+// Gives the notes away, so that there is room for new ones
+static DWORD take_notes(char *to) {
+    DWORD n;
+    EnterCriticalSection(&usb.turn);
+    n = report_length;
+    memcpy(usb.given, report_text, n);
+    report_length = usb.changes = 0;
+    LeaveCriticalSection(&usb.turn);
+    memcpy(to, usb.given, n);
+    return n;
 }
 
-static void tx_done(Xfer *x, void *priv, u32 status) {
-    Slot *s = priv;
-    Chan *c = &sound.ch[((u8 *)s - (u8 *)sound.ch) / sizeof(Chan)];
-    s->status = status;
-    s->len = x->actual;
-    s->state = FULL;
-    SetEvent(c->tx_event);
-}
-
-static u32 submit(Pipe *p, Slot *s, u32 len, u32 flags, u32 timeout, Done done) {
-    u32 e;
-    s->state = BUSY;
-    s->status = 0;
-    s->len = 0;
-    s->b.phys = 0;
-    s->b.mbuf = NULL;
-    usb_fill(s->x, p, s, &s->b, len, flags, timeout, done);
-    e = usb_submit(s->x);
-    if (e == U_IN_PROGRESS || e == U_OK) {
-        return U_OK;
-    }
-    s->state = FREE;
-    sound.st.last_error = e;
-    return e;
-}
-
-// keeps both receive buffers waiting at the iPhone, in order
-static u32 arm(Chan *c) {
-    u32 i, e;
-    for (i = 0; i < RX_SLOTS; ++i) {
-        Slot *s = &c->rx[(c->head + i) % RX_SLOTS];
-        if (s->state == FREE && (e = submit(c->in, s, CPL_BUF, SHORT_OK, 0, rx_done)) != U_OK) {
-            return e;
-        }
-    }
-    return U_OK;
-}
-
-// The iPhone may wait with the network until somebody fetches its notices, so one transfer always waits for the next
-// notice.
-static void bell_done(Xfer *x, void *priv, u32 status);
-
-static void bell_arm(void) {
-    u32 e = submit(sound.bell, &sound.note, 64, SHORT_OK, 0, bell_done);
-    if (e != U_OK) {
-        sound.log.end = e;
-    }
-}
-
-// called by the stack, lock held. The transfer is out of all lists here, so it may start again
-static void bell_done(Xfer *x, void *priv, u32 status) {
-    u32 n = x->actual;
-    sound.note.state = FREE;
-    if (status != U_OK) {
-        sound.log.end = status;
-        return;
-    }
-    if (sound.log.count < CPL_NOTE_LOG) {
-        sound.log.log[sound.log.count].ms = GetTickCount();
-        sound.log.log[sound.log.count].len = n;
-        memcpy(sound.log.log[sound.log.count].d, sound.note.b.va, n > 16 ? 16 : n);
-    }
-    ++sound.log.count;
-    if (sound.bell && !sound.closing && sound.st.state != CPL_S_GONE) {
-        bell_arm();
-    }
-}
-
-// lock held
-static void bell_close(void) {
-    if (sound.bell) {
-        usb_stop(sound.bell);
-        usb_close(sound.bell);
-    }
-    sound.bell = NULL;
-    if (sound.note.x) {
-        usb_free(sound.note.x);
-    }
-    sound.note.x = NULL;
-    sound.note.state = FREE;
-}
-
-// lock held
-static u32 bell_open(Iface *f) {
-    struct {
-        const u8 *desc;
-        u32 refs;
-    } *ep = f->eps;
-
-    u32 i, e;
-    for (i = 0; i < f->desc[4]; ++i) {
-        if (ep[i].desc && (ep[i].desc[3] & 3) == 3 && (ep[i].desc[2] & 0x80)) {
-            if (!(sound.note.x = usb_alloc(sound.dev))) {
-                return 7;
-            }
-            if ((e = usb_open(f, ep[i].desc[2], 1, &sound.bell)) != U_OK) {
-                sound.bell = NULL;
-                bell_close();
-                return e;
-            }
-            bell_arm();
-            return sound.log.end;
-        }
-    }
-    return CPL_SKIPPED;
-}
-
-// lock held
-static void chan_close(Chan *c) {
-    u32 i;
-    if (c->in) {
-        usb_stop(c->in); // cancels: every waiting transfer reports back before this returns
-    }
-    if (c->out) {
-        usb_stop(c->out);
-    }
-    if (c->in) {
-        usb_close(c->in);
-    }
-    if (c->out) {
-        usb_close(c->out);
-    }
-    c->in = c->out = NULL;
-    for (i = 0; i <= RX_SLOTS; ++i) {
-        Slot *s = i < RX_SLOTS ? &c->rx[i] : &c->tx;
-        if (s->x) {
-            usb_free(s->x);
-        }
-        s->x = NULL;
-        s->state = FREE;
-    }
-}
-
-// lock held
-static u32 chan_open(u32 n, Iface *f) {
-    Chan *c = &sound.ch[n];
-    const u8 *d = f->desc;
-    u32 i, e = U_OK, in = 0, out = 0;
-
-    struct {
-        const u8 *desc;
-        u32 refs;
-    } *ep = f->eps;
-
-    for (i = 0; i < d[4]; ++i) {
-        if (ep[i].desc && (ep[i].desc[3] & 3) == 2) {
-            if (ep[i].desc[2] & 0x80) {
-                in = ep[i].desc[2];
-            } else {
-                out = ep[i].desc[2];
-            }
-        }
-    }
-    if (!in || !out) {
-        return 0xA;
-    }
-    c->head = 0;
-    c->in_ep = in;
-    c->out_ep = out;
-    for (i = 0; i <= RX_SLOTS; ++i) {
-        Slot *s = i < RX_SLOTS ? &c->rx[i] : &c->tx;
-        s->state = FREE;
-        if (!(s->x = usb_alloc(sound.dev))) {
-            e = 7;
-            goto fail;
-        }
-    }
-    if ((e = usb_open(f, in, 1, &c->in)) != U_OK) {
-        c->in = NULL;
-        goto fail;
-    }
-    if ((e = usb_open(f, out, 1, &c->out)) != U_OK) {
-        c->out = NULL;
-        goto fail;
-    }
-    sound.st.pipes |= 1u << n;
-    return U_OK;
-fail:
-    chan_close(c);
-    return e;
-}
-
-// ---- the iPhone arrives and leaves (called by the stack, lock held) -------------------------------------------------
-static u32 request(u32 type, u32 req, u32 value, u32 index, u32 len, void *buf) {
-    u8 q[8];
-    q[0] = (u8)type;
-    q[1] = (u8)req;
-    q[2] = (u8)value;
-    q[3] = (u8)(value >> 8);
-    q[4] = (u8)index;
-    q[5] = (u8)(index >> 8);
-    q[6] = (u8)len;
-    q[7] = (u8)(len >> 8);
-    return usb_request(sound.dev, q, buf);
-}
-
-// A stalled pipe stays blocked until both sides start again. Same steps as the stack's own 0xC09C2D0C, but waiting for
-// the answer. Called by a program's thread with the lock held. usb_stop and request release the lock while they wait,
-// and the iPhone may leave meanwhile. Then cp_detach waits until `restarting` is 0 again before it closes the pipes, so
-// they stay valid in here.
-static void unstall(Chan *c, Pipe *p, u32 ep) {
-    u32 i, session = sound.st.session, e;
-    ++sound.restarting;
-    usb_stop(p);
-    if (session != sound.st.session) {
-        goto out; // the iPhone has left
-    }
-    if (p == c->in) {
-        for (i = 0; i < RX_SLOTS; ++i) {
-            if (c->rx[i].state == FULL && c->rx[i].status != U_OK) {
-                c->rx[i].state = FREE;
-            }
-        }
-    }
-    pipe_reset_toggle(p);
-    e = request(0x02, 1, 0, ep, 0, NULL); // CLEAR_FEATURE, ENDPOINT_HALT
-    if (e != U_OK && session == sound.st.session) {
-        sound.st.last_error = e;
-    }
-out:
-    --sound.restarting;
-}
-
-static int is_class(const u8 *d, u32 a, u32 b, u32 c) {
-    return d && d[5] == a && d[6] == b && d[7] == c;
-}
-
+// ---- descriptors ----------------------------------------------------------------------------------------------------
 static u32 le(const u8 *p, u32 n) {
     u32 v = 0;
     while (n--) {
@@ -415,15 +101,38 @@ static u32 le(const u8 *p, u32 n) {
     return v;
 }
 
+// the next descriptor of the configuration, NULL at the end
+static const u8 *after(const u8 *p) {
+    const u8 *end = usb.config + le(usb.config + 2, 2);
+    p = p ? p + p[0] : usb.config;
+    return p + 2 <= end && p[0] >= 2 && p + p[0] <= end ? p : NULL;
+}
+
+static const u8 *setting(u32 number, u32 alternate) {
+    const u8 *p;
+    for (p = after(NULL); p; p = after(p)) {
+        if (p[1] == 4 && p[0] >= 9 && p[2] == number && p[3] == alternate) {
+            return p;
+        }
+    }
+    return NULL;
+}
+
+// kind 2 = bulk, 3 = interrupt; in = 0x80 or 0
+static const u8 *endpoint(const u8 *p, u32 kind, u32 in) {
+    while (p && (p = after(p)) && p[1] != 4) {
+        if (p[1] == 5 && p[0] >= 7 && (p[3] & 3) == kind && (p[2] & 0x80) == in) {
+            return p;
+        }
+    }
+    return NULL;
+}
+
 // Two descriptors of a control interface: 0x0F names the string with the network address that the unit has to use, 0x1A
 // holds the abilities.
-static u32 ncm_byte(u32 control_if, u32 kind, u32 size, u32 at) {
-    const u8 *p = dev_config_desc(sound.dev), *end;
-    int here = 0;
-    for (end = p + le(p + 2, 2); p + 2 <= end && p[0] >= 2 && p + p[0] <= end; p += p[0]) {
-        if (p[1] == 4 && p[0] >= 9) {
-            here = p[2] == control_if;
-        } else if (here && p[1] == 0x24 && p[0] >= size && p[2] == kind) {
+static u32 ncm_byte(const u8 *p, u32 kind, u32 size, u32 at) {
+    while ((p = after(p)) && p[1] != 4) {
+        if (p[1] == 0x24 && p[0] >= size && p[2] == kind) {
             return p[at];
         }
     }
@@ -437,39 +146,70 @@ static u32 hex(u32 c) {
                                   : 16;
 }
 
+// ---- pipes ----------------------------------------------------------------------------------------------------------
+static u32 in_queue(u32 pipe) {
+    return pipe == CPL_MUX ? Q_MUX_IN : Q_NET_IN;
+}
+
+// chip.lock held. Keeps all buffers waiting at the iPhone, in order
+static void arm(u32 queue, u32 buffers) {
+    Queue *q = &chip.q[queue];
+    while (chip.taken && !chip.stuck && q->last - q->first < buffers) {
+        if (queue == Q_BELL) {
+            push(q, PID_IN, 0, physical(chip.mem + PAGE - 128), usb.bell_size); // one packet: a full one has no end
+        } else {
+            push(q, PID_IN, 0, physical(buffer(queue, q->last)), CPL_BUF);
+        }
+    }
+}
+
+static u32 pipe_open(u32 pipe, const u8 *of) {
+    const u8 *in = endpoint(of, 2, 0x80), *out = endpoint(of, 2, 0);
+    u32 q = in_queue(pipe);
+    if (!in || !out) {
+        return 0xA;
+    }
+    EnterCriticalSection(&chip.lock);
+    usb.in_ep[pipe] = in[2];
+    usb.out_ep[pipe] = out[2];
+    queue_open(q, OUR_ADDRESS, in[2], le(in + 4, 2));
+    queue_open(q + 1, OUR_ADDRESS, out[2], le(out + 4, 2));
+    usb.st.pipes |= 1u << pipe;
+    LeaveCriticalSection(&chip.lock);
+    return chip.stuck ? U_FAILED : U_OK;
+}
+
 // Order as in Linux and in the BMW project, whose iPhone kept the network closed until it was done this way: address,
 // alternate setting 0, block sizes, alternate setting 1, packet filter, and from then on somebody always listens on the
 // interrupt pipe and the data pipe. Steps that an iPhone may refuse without harm only show up in the notes.
-static u32 ncm_open(u32 n, Iface *control, Iface *data) {
-    u8 t[28];
-    u32 i, e, s, num = control->desc[2], *set = sound.log.set;
-    sound.st.ncm[n].control_if = num;
-    sound.st.ncm[n].has_interrupt = control->desc[4] != 0;
-    if ((s = ncm_byte(num, 0x0F, 13, 3)) != 0) {
-        u8 m[26];
-        memset(m, 0, sizeof m);
+static u32 network_open(const u8 *control, u32 data) {
+    u8 t[28], m[26];
+    u32 i, e, s, num = control[2], *set = usb.log.set;
+    const u8 *bell = endpoint(control, 3, 0x80);
+    usb.st.ncm[0].control_if = num;
+    usb.st.ncm[0].has_interrupt = bell != NULL;
+    if ((s = ncm_byte(control, 0x0F, 13, 3)) != 0) {
         if (request(0x80, 6, 0x300 | s, 0x409, sizeof m, m) == U_OK && m[0] == 26 && m[1] == 3) {
             for (i = 0; i < 6; ++i) {
-                sound.st.ncm[n].mac[i] = (u8)(hex(m[2 + 4 * i]) << 4 | (hex(m[4 + 4 * i]) & 15));
+                usb.st.ncm[0].mac[i] = (u8)(hex(m[2 + 4 * i]) << 4 | (hex(m[4 + 4 * i]) & 15));
             }
         }
     }
-    set[CPL_SET_IDLE] = usb_alternate(data, 0);
-    memset(t, 0, sizeof t);
+    set[CPL_SET_IDLE] = request(0x01, 11, 0, data, 0, NULL);
     if ((e = request(0xA1, 0x80, 0, num, sizeof t, t)) != U_OK) {
         return e; // GET_NTB_PARAMETERS
     }
-    sound.log.formats = le(t + 2, 2);
-    sound.st.ncm[n].in_max = le(t + 4, 4);
-    sound.st.ncm[n].out_max = le(t + 16, 4);
-    sound.st.ncm[n].out_divisor = le(t + 20, 2);
-    sound.st.ncm[n].out_remainder = le(t + 22, 2);
-    sound.st.ncm[n].out_align = le(t + 24, 2);
+    usb.log.formats = le(t + 2, 2);
+    usb.st.ncm[0].in_max = le(t + 4, 4);
+    usb.st.ncm[0].out_max = le(t + 16, 4);
+    usb.st.ncm[0].out_divisor = le(t + 20, 2);
+    usb.st.ncm[0].out_remainder = le(t + 22, 2);
+    usb.st.ncm[0].out_align = le(t + 24, 2);
     // SET_NTB_FORMAT: 16 bit
-    if (sound.log.formats & 2) {
+    if (usb.log.formats & 2) {
         set[CPL_SET_FORMAT] = request(0x21, 0x84, 0, num, 0, NULL);
     }
-    if (sound.st.ncm[n].in_max > CPL_BUF) {
+    if (usb.st.ncm[0].in_max > CPL_BUF) {
         t[0] = (u8)CPL_BUF;
         t[1] = (u8)(CPL_BUF >> 8);
         t[2] = t[3] = 0;
@@ -477,172 +217,376 @@ static u32 ncm_open(u32 n, Iface *control, Iface *data) {
         if ((e = set[CPL_SET_SIZE] = request(0x21, 0x86, 0, num, 4, t)) != U_OK) {
             return e;
         }
-        sound.st.ncm[n].in_max = CPL_BUF;
+        usb.st.ncm[0].in_max = CPL_BUF;
     }
-    if ((e = set[CPL_SET_ACTIVE] = usb_alternate(data, 1)) != U_OK) {
+    if ((e = set[CPL_SET_ACTIVE] = request(0x01, 11, 1, data, 0, NULL)) != U_OK) {
         return e;
     }
-    sound.log.abilities = ncm_byte(num, 0x1A, 6, 5);
+    usb.log.abilities = ncm_byte(control, 0x1A, 6, 5);
     // SET_ETHERNET_PACKET_FILTER: own, broadcast, multicast
-    if (sound.log.abilities & 1) {
+    if (usb.log.abilities & 1) {
         set[CPL_SET_FILTER] = request(0x21, 0x43, 0x1E, num, 0, NULL);
     }
-    if ((e = chan_open(CPL_NCM_A + n, data)) != U_OK) {
+    if ((e = pipe_open(CPL_NCM_A, setting(data, 1))) != U_OK) {
         return e;
     }
-    set[CPL_SET_LISTEN] = bell_open(control);
-    sound.log.ready_ms = GetTickCount();
-    return arm(&sound.ch[CPL_NCM_A + n]);
-}
-
-#define E_INVALID 87
-#define E_SMALL   122
-#define E_IN_USE  170
-#define E_GONE    1167
-#define E_IO      1117
-#define E_TIME    1460
-
-static i32 cp_match(Node *node) {
-    const Ivars *v = node_ivars(node);
-    if (!v || sound.closing || sound.node || v->vid != 0x5AC || (v->pid & 0xFFF0) != 0x12A0 || v->config != -1 ||
-        v->r2c != -1) {
-        return 0;
+    EnterCriticalSection(&chip.lock);
+    arm(Q_NET_IN, BUFFERS);
+    if (bell) {
+        usb.bell_size = le(bell + 4, 2) & 0x7FF;
+        usb.bell_size = usb.bell_size > 64 ? 64 : usb.bell_size;
+        queue_open(Q_BELL, OUR_ADDRESS, bell[2], le(bell + 4, 2));
+        arm(Q_BELL, 1);
+        set[CPL_SET_LISTEN] = U_OK;
     }
-    // did not work: leave it to the factory
-    if (sound.st.switches >= SWITCH_TRIES && dev_configs(v->dev) < 5) {
-        sound.st.switches = 0;
-        return 0;
-    }
-    return PRIORITY;
-}
-
-static u32 configure(void) {
-    Iface *f;
-    u32 i, n, e, ncm = 0;
-    sound.st.config_index = sound.st.configs - 1;
-    if ((e = usb_config(sound.dev, sound.st.config_index, 1)) != U_OK) {
-        return e;
-    }
-    f = dev_ifaces(sound.dev);
-    n = dev_config_desc(sound.dev)[4];
-    for (i = 0; i < n; ++i) {
-        if (is_class(f[i].desc, 0xFF, 0xFE, 2) && !sound.ch[CPL_MUX].in) {
-            if ((e = chan_open(CPL_MUX, &f[i])) != U_OK) {
-                return e;
-            }
-        } else if (is_class(f[i].desc, 2, 0x0D, 0) && i + 1 < n && ncm < NETWORKS &&
-                   is_class(f[i + 1].desc, 0x0A, 0, 1)) {
-            // visible in pipes; usbmux still works
-            if ((e = ncm_open(ncm, &f[i], &f[i + 1])) != U_OK) {
-                sound.st.last_error = e;
-            }
-            ++ncm;
-        }
-    }
-    return sound.st.pipes & 1 ? U_OK : 0xA;
-}
-
-static u32 cp_attach(Node *node) {
-    u32 i, e;
-    u8 reply = 0xFF, *p = (u8 *)&sound.st.last_error;
-    if (sound.node || sound.closing) {
-        return 0xA;
-    }
-    sound.attaching = 1;
-    i = sound.st.switches;
-    memset(p, 0, sizeof sound.st - (u32)(p - (u8 *)&sound.st));
-    sound.st.switches = i;
-    memset(&sound.log, 0, sizeof sound.log);
-    sound.log.size = sizeof sound.log;
-    for (i = 0; i < CPL_SET_STEPS; ++i) {
-        sound.log.set[i] = CPL_SKIPPED;
-    }
-    sound.node = node;
-    sound.dev = node_ivars(node)->dev;
-    sound.log.session = ++sound.st.session;
-    sound.st.configs = dev_configs(sound.dev);
-    // normal mode: ask for the mode with NCM. The iPhone then reconnects by itself
-    if (sound.st.configs < 5) {
-        sound.st.state = CPL_S_SWITCHING;
-        ++sound.st.switches;
-        e = request(0xC0, 0x52, 0, 4, 1, &reply);
-        if (e != U_OK || reply != 0) {
-            sound.st.state = CPL_S_REFUSED;
-            sound.st.last_error = e;
-        }
-    } else {
-        sound.st.switches = 0;
-        e = configure();
-        if (e != U_OK) {
-            bell_close();
-            for (i = 0; i < CPL_PIPES; ++i) {
-                chan_close(&sound.ch[i]);
-            }
-            sound.st.pipes = 0;
-            sound.st.last_error = e;
-            sound.st.state = CPL_S_CONFIG_FAILED;
-        } else {
-            sound.st.state = CPL_S_READY;
-        }
-    }
-    sound.attaching = 0;
-    return U_OK; // keep the iPhone even after an error, so that it can be read in the status
-}
-
-static u32 cp_detach(Node *node) {
-    u32 i;
-    if (node != sound.node) {
-        return U_OK;
-    }
-    sound.st.state = CPL_S_GONE;
-    ++sound.st.session;
-    sound.st.pipes = 0;
-    while (sound.restarting) {
-        usb_sleep(5); // see unstall
-    }
-    bell_close();
-    for (i = 0; i < CPL_PIPES; ++i) {
-        chan_close(&sound.ch[i]);
-    }
-    sound.node = NULL;
-    sound.dev = NULL;
-    wake();
+    LeaveCriticalSection(&chip.lock);
+    usb.log.ready_ms = GetTickCount();
     return U_OK;
 }
 
-static const Methods DRIVER_METHODS = {cp_match, cp_attach, cp_detach, NULL, NULL, NULL, NULL, NULL, NULL};
+// The iPhone may wait with the network until somebody fetches its notices. `turn` held
+static void listen(void) {
+    Queue *q = &chip.q[Q_BELL];
+    u32 token, n;
+    EnterCriticalSection(&chip.lock);
+    if (q->first != q->last && !((token = step(q, q->first)[2]) & T_ACTIVE)) {
+        ++q->first;
+        if (token & T_HALTED) {
+            usb.log.end = result(token);
+        } else {
+            n = usb.bell_size - T_LEFT(token);
+            if (usb.log.count < CPL_NOTE_LOG) {
+                usb.log.log[usb.log.count].ms = GetTickCount();
+                usb.log.log[usb.log.count].len = n;
+                memcpy(usb.log.log[usb.log.count].d, chip.mem + PAGE - 128, n > 16 ? 16 : n);
+            }
+            ++usb.log.count;
+            arm(Q_BELL, 1);
+        }
+    }
+    LeaveCriticalSection(&chip.lock);
+}
 
-// An iPhone that was there before us belongs to the factory's iPod driver, and the stack offers it to us only after the
-// next plug-in. So take it over. Only until the first iPhone: one that we gave up stays with the factory. Lock held.
-static void take_over(void) {
-    Drv *d;
-    Node *n;
-    if (sound.st.state != CPL_S_WAITING || sound.taking) {
+// ---- the iPhone arrives and leaves (`turn` held) --------------------------------------------------------------------
+static u32 configure(void) {
+    const u8 *p, *d;
+    u32 e, all, mux = 0, ncm = 0;
+    usb.st.config_index = usb.st.configs - 1;
+    memset(usb.config, 0, sizeof usb.config);
+    if ((e = request(0x80, 6, 0x200 | usb.st.config_index, 0, 9, usb.config)) != U_OK) {
+        return e;
+    }
+    all = le(usb.config + 2, 2);
+    if (all < 9 || all > sizeof usb.config) {
+        return 0xA;
+    }
+    if ((e = request(0x80, 6, 0x200 | usb.st.config_index, 0, all, usb.config)) != U_OK) {
+        return e;
+    }
+    if (le(usb.config + 2, 2) != all) {
+        return 0xA;
+    }
+    if ((e = request(0, 9, usb.config[5], 0, 0, NULL)) != U_OK) {
+        return e;
+    }
+    for (p = after(NULL); p; p = after(p)) {
+        if (p[1] != 4 || p[0] < 9 || p[3]) {
+            continue;
+        }
+        if (p[5] == 0xFF && p[6] == 0xFE && p[7] == 2 && !mux) {
+            if ((e = pipe_open(CPL_MUX, p)) != U_OK) {
+                return e;
+            }
+            mux = 1;
+        } else if (p[5] == 2 && p[6] == 0x0D && !p[7] && !ncm && (d = setting(p[2] + 1u, 1)) && d[5] == 0x0A &&
+                   d[7] == 1) {
+            // visible in pipes; usbmux still works
+            if ((e = network_open(p, d[2])) != U_OK) {
+                usb.st.last_error = e;
+            }
+            ncm = 1;
+        }
+    }
+    return mux ? U_OK : 0xA;
+}
+
+static void leave(void) {
+    u32 i;
+    EnterCriticalSection(&chip.lock);
+    usb.phone = 0;
+    usb.st.state = CPL_S_GONE;
+    ++usb.st.session;
+    usb.st.pipes = 0;
+    if (chip.taken && list_runs(0)) {
+        for (i = 0; i < QUEUES; ++i) {
+            rewind(&chip.q[i], 0);
+        }
+        list_runs(1);
+    }
+    LeaveCriticalSection(&chip.lock);
+    note("the iPhone is gone:");
+    note_u(" bytes ", usb.st.rx_bytes[CPL_MUX] + usb.st.rx_bytes[CPL_NCM_A]);
+    note_u(", slow writes ", usb.slow_writes);
+    note_u(", errors reading ", usb.read_errors);
+    note_u(" writing ", usb.write_errors);
+    note_u(", interrupts switched on by others ", chip.disturbed);
+    rpt_nl();
+}
+
+static int is_iphone(const u8 *d) {
+    return le(d + 8, 2) == 0x5AC && (le(d + 10, 2) & 0xFFF0) == 0x12A0;
+}
+
+// It did not answer, or it was just pulled out: the next look at the socket finds it again. 0 = that did not help
+// either
+static int once_more(void) {
+    if (++usb.silent < SILENT_TRIES) {
+        return 1;
+    }
+    usb.silent = 0;
+    return 0;
+}
+
+// Sets the iPhone at OUR_ADDRESS up. 0 = it did not want the CarPlay mode three times: leave it to the factory
+static int begin(u32 configs) {
+    u8 reply = 0xFF, *p = (u8 *)&usb.st.last_error;
+    u32 i, e, switches = usb.st.switches;
+    if (configs < 5 && switches >= SWITCH_TRIES) {
+        usb.st.switches = 0;
+        return 0;
+    }
+    EnterCriticalSection(&chip.lock);
+    memset(p, 0, sizeof usb.st - (u32)(p - (u8 *)&usb.st));
+    memset(&usb.log, 0, sizeof usb.log);
+    usb.log.size = sizeof usb.log;
+    for (i = 0; i < CPL_SET_STEPS; ++i) {
+        usb.log.set[i] = CPL_SKIPPED;
+    }
+    usb.slow_writes = usb.read_errors = usb.write_errors = 0;
+    usb.log.session = ++usb.st.session;
+    usb.st.configs = configs;
+    usb.st.state = CPL_S_SWITCHING;
+    usb.phone = 1;
+    LeaveCriticalSection(&chip.lock);
+    // normal mode: ask for the mode with NCM. The iPhone then reconnects by itself
+    if (configs < 5) {
+        usb.st.switches = switches + 1;
+        e = request(0xC0, 0x52, 0, 4, 1, &reply);
+        if (e != U_OK || (reply != 0 && reply != MARK)) {
+            usb.st.last_error = e;
+            usb.st.state = CPL_S_REFUSED;
+        }
+        note_u("asked for CarPlay mode, result ", e);
+        note_u(", answer ", reply);
+        rpt_nl();
+        return 1;
+    }
+    e = configure();
+    if (e != U_OK) {
+        usb.st.last_error = e;
+        usb.st.pipes = 0;
+    }
+    usb.st.state = e == U_OK ? CPL_S_READY : CPL_S_CONFIG_FAILED;
+    note_u("set up, result ", e);
+    note_u(", network ", usb.st.last_error);
+    note_u(", pipes ", usb.st.pipes);
+    rpt_nl();
+    return 1; // keep the iPhone even after an error, so that it can be read in the status
+}
+
+// The device in chip.port gets a new start. 0 = it is not for us
+static int arrive(void) {
+    u8 d[18];
+    u32 e;
+    memset(d, 0, sizeof d);
+    EnterCriticalSection(&chip.lock);
+    queue_open(Q_CONTROL, 0, 0, 64);
+    LeaveCriticalSection(&chip.lock);
+    if (!port_reset()) {
+        note("no fast device:");
+        note_ports();
+        return once_more();
+    }
+    e = request(0x80, 6, 0x100, 0, sizeof d, d);
+    note("device ");
+    rpt_x(le(d + 8, 4));
+    note_u(", configurations ", d[17]);
+    note_u(", result ", e);
+    rpt_nl();
+    if (e == U_OK && !is_iphone(d)) {
+        usb.silent = usb.st.switches = 0;
+        return 0;
+    }
+    if (e != U_OK || request(0, 5, OUR_ADDRESS, 0, 0, NULL) != U_OK) {
+        return once_more();
+    }
+    usb.silent = 0;
+    Sleep(10);
+    EnterCriticalSection(&chip.lock);
+    queue_open(Q_CONTROL, OUR_ADDRESS, 0, 64);
+    LeaveCriticalSection(&chip.lock);
+    return begin(d[17]);
+}
+
+static void release(const char *why) {
+    give_back();
+    usb.judged = 1;
+    usb.was = ~0u;
+    note(why);
+    note_x(": chip given back, command ", chip.r[R_COMMAND]);
+    note_x(" status ", chip.r[R_STATUS]);
+    note_ports();
+}
+
+static int borrow(void) {
+    int ok = take();
+    if (!ok && ++usb.refused > 3) {
+        return 0; // tried again every two seconds: room for other notes
+    }
+    note(ok ? "chip borrowed:" : "chip NOT borrowed:");
+    note_x(" command ", chip.old_command);
+    note_x(" interrupts ", chip.old_interrupts);
+    note_x(" list ", chip.old_list);
+    note_ports();
+    return ok;
+}
+
+// ---- watching -------------------------------------------------------------------------------------------------------
+// A socket of the chip for slow devices does not count, and borrowing the fast chip does not touch it. On the unit of
+// 2017 the first socket always belongs to that chip.
+static int plugged(u32 i) {
+    return (port_state(i) & (P_CONNECTED | P_OTHER)) == P_CONNECTED;
+}
+
+// The unit's software has the chip
+static void watch_theirs(void) {
+    u32 i, e, now = 0, used = 0, address;
+    u8 d[18];
+    if (chip.stuck) {
         return;
     }
-    for (d = STACK_FIRST; d; d = d->next) {
-        for (n = d->bus == 1 ? d->nodes : NULL; n; n = n->next) {
-            if (cp_match(n)) {
-                sound.taking = 1; // the lock is free now and then meanwhile
-                usb_offer_again(n);
-                sound.taking = 0;
-                return;
-            }
+    for (i = 0; i < chip.ports; ++i) {
+        u32 s = port_state(i);
+        now |= (s & (P_CONNECTED | P_OTHER | P_ENABLED | P_CHANGED)) << 16 * (i & 1);
+        if (plugged(i)) {
+            ++used;
+            chip.port = i;
         }
+    }
+    if (now != usb.was) {
+        // what was judged stays so until the socket is empty
+        usb.judged = usb.judged && used;
+        usb.was = now;
+        usb.since = GetTickCount();
+        if (usb.changes < CHANGES) {
+            ++usb.changes;
+            note("the unit has the chip:");
+            note_ports();
+        }
+        return;
+    }
+    if (usb.judged || age(usb.since) < QUIET_MS) {
+        return;
+    }
+    usb.since = GetTickCount(); // the next try, if this one leads to nothing
+    if (!used) {
+        borrow();
+        return;
+    }
+    if (used > 1 || !device_there() || !(address = only_address())) {
+        return;
+    }
+    if (!borrow()) {
+        return;
+    }
+    memset(d, 0, sizeof d);
+    EnterCriticalSection(&chip.lock);
+    queue_open(Q_CONTROL, address, 0, 64);
+    LeaveCriticalSection(&chip.lock);
+    e = request(0x80, 6, 0x100, 0, sizeof d, d);
+    if (e != U_OK || !is_iphone(d)) {
+        release("something else was plugged in first");
+        usb.judged = e == U_OK;
+        return;
+    }
+    note("the iPhone was there first");
+    rpt_nl();
+    if (!arrive()) {
+        release("the iPhone does not want to");
     }
 }
 
-// The same for our own iPhone, when a program could not get any further with it
+static void watch_ours(void) {
+    u32 i, t0;
+    if (!still_ours()) {
+        if (usb.phone) {
+            leave();
+        }
+        usb.was = ~0u;
+        note("the unit's software has started the chip anew");
+        rpt_nl();
+        return;
+    }
+    if (chip.stuck) {
+        if (usb.phone) {
+            leave();
+        }
+        release("THE CHIP DOES NOT STOP");
+        return;
+    }
+    if (usb.phone) {
+        if (device_there()) {
+            listen();
+        } else {
+            leave();
+        }
+        return;
+    }
+    for (i = 0; i < chip.ports; ++i) {
+        if (!plugged(i)) {
+            continue;
+        }
+        usb.silent = chip.port == i ? usb.silent : 0;
+        chip.port = i;
+        for (t0 = GetTickCount(); age(t0) < STEADY_MS; Sleep(10)) {
+            if (!plugged(i)) {
+                return;
+            }
+        }
+        if (!arrive()) {
+            release("not for us");
+        }
+        return;
+    }
+}
+
+static DWORD watch(void *x) {
+    while (!usb.closing) {
+        EnterCriticalSection(&usb.turn);
+        if (chip.taken) {
+            watch_ours();
+        } else if (clocks_on()) {
+            watch_theirs();
+        }
+        LeaveCriticalSection(&usb.turn);
+        Sleep(TICK_MS);
+    }
+    return 0;
+}
+
+// The same iPhone once more. Its socket is only reset when setting it up had failed: a reset can end the CarPlay mode
 static DWORD again(void) {
     DWORD e = E_GONE;
-    usb_lock();
-    if (sound.node && !sound.attaching && !sound.taking && !sound.closing) {
-        sound.taking = 1;
-        usb_offer_again(sound.node);
-        sound.taking = 0;
+    u32 configs = usb.st.configs, failed_before = usb.st.state == CPL_S_CONFIG_FAILED;
+    EnterCriticalSection(&usb.turn);
+    if (usb.phone && chip.taken && !usb.closing && device_there()) {
+        leave();
+        if (!(failed_before ? arrive() : begin(configs))) {
+            release("the iPhone does not want to");
+        }
         e = 0;
     }
-    usb_unlock();
+    LeaveCriticalSection(&usb.turn);
     return e;
 }
 
@@ -653,168 +597,158 @@ static BOOL fail(DWORD e) {
 }
 
 static int live(const CplIo *q) {
-    return sound.st.state == CPL_S_READY && q->session == sound.st.session && (sound.st.pipes >> q->pipe & 1) &&
-           !sound.closing;
+    return usb.st.state == CPL_S_READY && q->session == usb.st.session && (usb.st.pipes >> q->pipe & 1) &&
+           !usb.closing && chip.taken && !chip.stuck;
 }
 
-static DWORD do_read(Chan *c, const CplIo *q, u8 *out, DWORD *got) {
-    DWORD t0 = GetTickCount(), wait = q->wait_ms > CPL_WAIT_MAX ? CPL_WAIT_MAX : q->wait_ms, used;
-    Slot *s;
-    u32 e;
+// A blocked pipe stays blocked until both sides start again. chip.lock held, and released here: the request waits
+static u32 failed(const CplIo *q, Queue *pipe, u32 token, u32 ep) {
+    u32 e = token & T_ACTIVE ? U_TIMEOUT : result(token);
+    usb.st.last_error = e;
+    queue_restart(pipe, e == U_STALLED);
+    LeaveCriticalSection(&chip.lock);
+    if (e == U_STALLED && (e = request(0x02, 1, 0, ep, 0, NULL)) != U_OK && live(q)) { // CLEAR_FEATURE, ENDPOINT_HALT
+        usb.st.last_error = e;
+    }
+    return E_IO;
+}
+
+static u32 micros(const LARGE *from) {
+    LARGE now;
+    u32 second = usb.second.lo;
+    QueryPerformanceCounter(&now);
+    now.lo -= from->lo;
+    return second >= 1000000 ? now.lo / (second / 1000000) : now.lo * (1000000 / (second ? second : 1));
+}
+
+static DWORD do_read(const CplIo *q, u8 *out, DWORD *got) {
+    u32 t0 = GetTickCount(), wait = q->wait_ms > CPL_WAIT_MAX ? CPL_WAIT_MAX : q->wait_ms, queue = in_queue(q->pipe);
+    u32 token, n;
+    Queue *c = &chip.q[queue];
     for (;;) {
-        usb_lock();
+        EnterCriticalSection(&chip.lock);
         if (!live(q)) {
-            usb_unlock();
+            LeaveCriticalSection(&chip.lock);
             return E_GONE;
         }
-        e = arm(c);
-        s = &c->rx[c->head];
-        if (s->state == FULL) {
+        arm(queue, BUFFERS);
+        token = step(c, c->first)[2];
+        if (!(token & T_ACTIVE)) {
             break; // leaves with the lock
         }
-        usb_unlock();
-        if (e != U_OK) {
-            return E_IO;
+        LeaveCriticalSection(&chip.lock);
+        if (age(t0) >= wait) {
+            return E_TIME; // the buffer stays with the iPhone, nothing gets lost
         }
-        used = GetTickCount() - t0;
-        if (used >= wait) {
-            return E_TIME; // the transfer stays with the iPhone, nothing gets lost
-        }
-        WaitForSingleObject(c->rx_event, wait - used);
+        Sleep(1);
     }
-    e = s->status;
-    used = s->len;
-    if (e != U_OK) {
-        s->state = FREE;
-        c->head = (c->head + 1) % RX_SLOTS;
-        sound.st.last_error = e;
-        if (e == U_STALLED) {
-            unstall(c, c->in, c->in_ep);
-        }
-        usb_unlock();
-        return e == U_CANCELLED ? E_GONE : E_IO;
+    if (token & T_HALTED) {
+        ++usb.read_errors;
+        return failed(q, c, token, usb.in_ep[q->pipe]);
     }
-    usb_unlock();
-    if (used > CPL_BUF) {
+    LeaveCriticalSection(&chip.lock);
+    n = CPL_BUF - T_LEFT(token);
+    if (n > CPL_BUF) {
         return E_IO;
     }
-    // safe without the lock: a FULL slot is ours, and its memory lives until Deinit
-    memcpy(out, s->b.va, used);
-    *got = used;
-    usb_lock();
-    if (live(q) && s->state == FULL) {
-        s->state = FREE;
-        c->head = (c->head + 1) % RX_SLOTS;
-        sound.st.rx_bytes[q->pipe] += used;
-        arm(c);
+    // safe without the lock: this buffer does not go to the chip again before the next lines, and lives until Deinit
+    memcpy(out, buffer(queue, c->first), n);
+    EnterCriticalSection(&chip.lock);
+    if (!live(q)) {
+        LeaveCriticalSection(&chip.lock);
+        return E_GONE;
     }
-    usb_unlock();
+    ++c->first;
+    usb.st.rx_bytes[q->pipe] += n;
+    arm(queue, BUFFERS);
+    LeaveCriticalSection(&chip.lock);
+    *got = n;
     return 0;
 }
 
-static DWORD do_write(Chan *c, const CplIo *q, const u8 *data, u32 len, DWORD *got) {
-    DWORD t0 = GetTickCount(), limit = TX_LIMIT(q->pipe);
-    Slot *s = &c->tx;
-    u32 e;
-    usb_lock();
-    e = !live(q) ? E_GONE : s->state == BUSY ? E_IN_USE : 0;
-    usb_unlock();
-    if (e) {
-        return e;
-    }
-    memcpy(s->b.va, data, len);
-    usb_lock();
+static DWORD do_write(const CplIo *q, const u8 *data, u32 len, DWORD *got) {
+    u32 t0 = GetTickCount(), queue = in_queue(q->pipe) + 1, token;
+    Queue *c = &chip.q[queue];
+    LARGE before;
+    memcpy(buffer(queue, 0), data, len);
+    EnterCriticalSection(&chip.lock);
     if (!live(q)) {
-        usb_unlock();
+        LeaveCriticalSection(&chip.lock);
         return E_GONE;
     }
-    e = submit(c->out, s, len, 0, limit, tx_done);
-    usb_unlock();
-    if (e != U_OK) {
-        return E_IO;
-    }
+    push(c, PID_OUT, 0, physical(buffer(queue, 0)), len);
+    QueryPerformanceCounter(&before);
     for (;;) {
-        usb_lock();
+        token = step(c, c->first)[2];
+        if (!(token & T_ACTIVE)) {
+            break; // leaves with the lock
+        }
+        LeaveCriticalSection(&chip.lock);
+        if (micros(&before) >= SPIN_US) {
+            ++usb.slow_writes;
+            Sleep(1);
+        }
+        EnterCriticalSection(&chip.lock);
         if (!live(q)) {
-            usb_unlock();
+            LeaveCriticalSection(&chip.lock);
             return E_GONE;
         }
-        if (s->state != BUSY) {
+        if (age(t0) > TX_LIMIT(q->pipe)) {
+            token = step(c, c->first)[2];
             break;
         }
-        usb_unlock();
-        if (GetTickCount() - t0 > limit + 2000) {
-            return E_TIME;
-        }
-        WaitForSingleObject(c->tx_event, 500);
     }
-    e = s->status;
-    *got = s->len;
-    s->state = FREE;
-    if (e == U_OK) {
-        sound.st.tx_bytes[q->pipe] += s->len;
-    } else {
-        sound.st.last_error = e;
+    if (token & (T_ACTIVE | T_HALTED)) {
+        ++usb.write_errors;
+        return failed(q, c, token, usb.out_ep[q->pipe]);
     }
-    if (e == U_STALLED) {
-        unstall(c, c->out, c->out_ep);
-    }
-    usb_unlock();
-    return e == U_OK ? 0 : E_IO;
+    ++c->first;
+    *got = len - T_LEFT(token);
+    usb.st.tx_bytes[q->pipe] += *got;
+    LeaveCriticalSection(&chip.lock);
+    return 0;
 }
 
 BOOL CPL_IOControl(DWORD ctx, DWORD code, u8 *in, DWORD inlen, u8 *out, DWORD outlen, DWORD *ret) {
     CplIo q;
     CplStatus st;
+    CplNotes k;
     DWORD e, got = 0;
-    Chan *c;
     i32 *turn;
     if (ret) {
         *ret = 0;
     }
-    if (code == CPL_STATUS) {
-        if (!out || outlen < sizeof st) {
+    if (code == CPL_STATUS || code == CPL_NOTES) {
+        u32 n = code == CPL_STATUS ? sizeof st : sizeof k;
+        if (!out || outlen < n) {
             return fail(E_SMALL);
         }
-        if (sound.full) {
-            usb_lock();
-            take_over();
-        }
-        memcpy(&st, &sound.st, sizeof st);
-        if (sound.full) {
-            usb_unlock();
-        }
-        memcpy(out, &st, sizeof st);
+        EnterCriticalSection(&chip.lock);
+        memcpy(&st, &usb.st, sizeof st);
+        memcpy(&k, &usb.log, sizeof k);
+        LeaveCriticalSection(&chip.lock);
+        memcpy(out, code == CPL_STATUS ? (void *)&st : (void *)&k, n);
         if (ret) {
-            *ret = sizeof st;
+            *ret = n;
         }
         return TRUE;
     }
-    if (code == CPL_NOTES) {
-        CplNotes k;
-        if (!out || outlen < sizeof k) {
+    if (code == CPL_TEXT && usb.full) {
+        if (!out || outlen < CPL_TEXT_MAX || !ret) {
             return fail(E_SMALL);
         }
-        if (sound.full) {
-            usb_lock();
-        }
-        memcpy(&k, &sound.log, sizeof k);
-        if (sound.full) {
-            usb_unlock();
-        }
-        memcpy(out, &k, sizeof k);
-        if (ret) {
-            *ret = sizeof k;
-        }
+        InterlockedIncrement(&usb.users);
+        *ret = take_notes((char *)out);
+        InterlockedDecrement(&usb.users);
         return TRUE;
     }
-    if (code == CPL_AGAIN && sound.full) {
-        InterlockedIncrement(&sound.users);
+    if (code == CPL_AGAIN && usb.full) {
+        InterlockedIncrement(&usb.users);
         e = again();
-        InterlockedDecrement(&sound.users);
+        InterlockedDecrement(&usb.users);
         return e ? fail(e) : TRUE;
     }
-    if (!sound.full || !in || inlen != sizeof q || (code != CPL_READ && code != CPL_WRITE)) {
+    if (!usb.full || !in || inlen != sizeof q || (code != CPL_READ && code != CPL_WRITE)) {
         return fail(E_INVALID);
     }
     memcpy(&q, in, sizeof q);
@@ -827,18 +761,17 @@ BOOL CPL_IOControl(DWORD ctx, DWORD code, u8 *in, DWORD inlen, u8 *out, DWORD ou
     if (code == CPL_WRITE && outlen > CPL_BUF) {
         return fail(E_INVALID);
     }
-    c = &sound.ch[q.pipe];
-    turn = code == CPL_READ ? &c->reading : &c->writing;
-    InterlockedIncrement(&sound.users);
-    if (sound.closing) {
+    turn = code == CPL_READ ? &usb.reading[q.pipe] : &usb.writing[q.pipe];
+    InterlockedIncrement(&usb.users);
+    if (usb.closing) {
         e = E_GONE;
     } else if (InterlockedExchange(turn, 1)) {
         e = E_IN_USE;
     } else {
-        e = code == CPL_READ ? do_read(c, &q, out, &got) : do_write(c, &q, out, outlen, &got);
+        e = code == CPL_READ ? do_read(&q, out, &got) : do_write(&q, out, outlen, &got);
         InterlockedExchange(turn, 0);
     }
-    InterlockedDecrement(&sound.users);
+    InterlockedDecrement(&usb.users);
     if (ret) {
         *ret = got;
     }
@@ -846,104 +779,105 @@ BOOL CPL_IOControl(DWORD ctx, DWORD code, u8 *in, DWORD inlen, u8 *out, DWORD ou
 }
 
 // ---- start and end --------------------------------------------------------------------------------------------------
-static u32 fingerprint(void) {
-    const volatile u32 *p = (const volatile u32 *)USBWARE_TEXT;
-    u32 n = USBWARE_SIZE / 4, h = 0x811C9DC5u;
-    while (n--) {
-        h = (h ^ *p++) * 0x01000193u;
+static void drop(void) {
+    HINSTANCE dll = usb.dll;
+    if (chip.mem && !chip.stuck) {
+        FreePhysMem(chip.mem); // a chip that does not stop may still write there
     }
-    return h;
+    memset(&chip, 0, sizeof chip);
+    memset(&usb, 0, sizeof usb);
+    usb.dll = dll;
+    report_length = 0;
 }
 
-static void drop(void) {
-    u32 i;
-    for (i = 0; i < CPL_PIPES; ++i) {
-        if (sound.ch[i].rx_event) {
-            CloseHandle(sound.ch[i].rx_event);
-        }
-        if (sound.ch[i].tx_event) {
-            CloseHandle(sound.ch[i].tx_event);
-        }
+// The unit's software has started the chip
+static int chip_runs(void) {
+    u32 cpu;
+    __asm__ volatile("mfc0 %0, $15" : "=r"(cpu));
+    // on another processor, or without the clock, even a look at the chip can stop the unit
+    if (cpu >> 16 != CPU_KIND || !clocks_on() || (CHIP[0] & 0xFFFF00FF) != CHIP_KIND) {
+        return 0;
     }
-    if (sound.mem) {
-        VirtualFree(sound.mem, 0, MEM_RELEASE);
+    chip.r = CHIP + CHIP_KIND % 256 / 4;
+    chip.ports = CHIP[1] & 15;
+    return chip.ports && (chip.r[R_CONFIGURED] & 1);
+}
+
+// The driver does not need this version, but the owner should know that nobody tried another one yet. Where the code is
+// somewhere else, this look can fail: Windows then refuses the driver, which means the same.
+static int tried_version(void) {
+    HINSTANCE usbware = LoadLibraryW(L"USBware.dll"); // already loaded: only makes sure that it stays
+    int ok = usbware && fingerprint() == USBWARE_HASH;
+    if (usbware) {
+        FreeLibrary(usbware);
     }
-    if (sound.usbware) {
-        FreeLibrary(sound.usbware);
-    }
-    memset(&sound, 0, sizeof sound);
+    return ok;
 }
 
 DWORD CPL_Init(DWORD context, const void *bus) {
-    u32 i, k, e;
-    u8 *m;
-    DWORD info = context;
-    if (sound.st.size || (info != CPL_CHECK_ONLY && info != CPL_FULL)) {
+    u32 i;
+    if (usb.st.size || (context != CPL_CHECK_ONLY && context != CPL_TRIED && context != CPL_FULL)) {
         return 0;
     }
-    // already loaded: only makes sure that it stays
-    if (!(sound.usbware = LoadLibraryW(L"USBware.dll"))) {
-        return 0;
+    for (i = 0; i < START_MS / 100 && !chip_runs(); ++i) {
+        Sleep(100);
     }
-    // another version, or not started
-    if (fingerprint() != USBWARE_HASH || !STACK_LOCK || !STACK_DRIVERS) {
+    if (!chip_runs() || (context == CPL_TRIED && !tried_version())) {
         drop();
-        SetLastError(1150);
+        SetLastError(E_VERSION);
         return 0;
     }
-    sound.st.size = sizeof sound.st;
-    sound.st.version = CPL_VERSION;
-    sound.st.state = CPL_S_CHECKED;
-    if (info == CPL_CHECK_ONLY) {
+    usb.st.size = sizeof usb.st;
+    usb.st.version = CPL_VERSION;
+    usb.st.state = CPL_S_CHECKED;
+    if (context != CPL_FULL) {
         return 1;
     }
-    m = sound.mem = VirtualAlloc(NULL, CPL_PIPES * (RX_SLOTS + 1) * CPL_BUF + 4096, MEM_COMMIT, PAGE_READWRITE);
-    if (!m) {
+    chip.mem = AllocPhysMem(CHIP_MEM, PAGE_READWRITE | PAGE_NOCACHE, PAGE - 1, 0, &chip.physical);
+    if (!chip.mem) {
         drop();
         return 0;
     }
-    for (i = 0; i < CPL_PIPES; ++i) {
-        Chan *c = &sound.ch[i];
-        for (k = 0; k < RX_SLOTS; ++k, m += CPL_BUF) {
-            c->rx[k].b.va = m;
-        }
-        c->tx.b.va = m;
-        m += CPL_BUF;
-        c->rx_event = CreateEventW(NULL, FALSE, FALSE, NULL);
-        c->tx_event = CreateEventW(NULL, FALSE, FALSE, NULL);
-        if (!c->rx_event || !c->tx_event) {
-            drop();
-            return 0;
-        }
-    }
-    sound.note.b.va = m;
-    sound.st.state = CPL_S_WAITING;
-    sound.full = 1;
-    usb_lock();
-    e = usb_register(1, &DRIVER_METHODS, "cplay", 0, &sound.drv);
-    usb_unlock();
-    if (e != U_OK || !sound.drv) {
+    // the chip does not see what only is in the cache of the processor
+    *(volatile u32 *)chip.mem = CHIP_KIND;
+    if (*REGISTERS(chip.physical) != CHIP_KIND) {
         drop();
         return 0;
     }
+    QueryPerformanceFrequency(&usb.second);
+    InitializeCriticalSection(&chip.lock);
+    InitializeCriticalSection(&chip.control);
+    InitializeCriticalSection(&usb.turn);
+    usb.st.state = CPL_S_WAITING;
+    usb.was = ~0u;
+    usb.full = 1;
+    note_x("memory ", chip.physical);
+    note_x(" kind ", CHIP[0]);
+    note_x(" command ", chip.r[R_COMMAND]);
+    note_x(" status ", chip.r[R_STATUS]);
+    note_ports();
+    usb.thread = CreateThread(NULL, 0, watch, NULL, 0, NULL);
+    if (!usb.thread) {
+        drop();
+        return 0;
+    }
+    CeSetThreadPriority(usb.thread, 200);
     return 1;
 }
 
 BOOL CPL_Deinit(DWORD ctx) {
-    if (sound.full) {
-        sound.closing = 1;
-        usb_lock();
-        while (sound.attaching || sound.taking) {
-            usb_unlock();
+    if (usb.full) {
+        usb.closing = 1;
+        WaitForSingleObject(usb.thread, 0xFFFFFFFFu);
+        CloseHandle(usb.thread);
+        while (usb.users > 0) {
             Sleep(10);
-            usb_lock();
         }
-        // detaches: stops all transfers, then offers the iPhone to the factory drivers
-        usb_unregister(sound.drv);
-        usb_unlock();
-        while (sound.users > 0) {
-            wake();
-            Sleep(10);
+        if (chip.taken) {
+            if (usb.phone) {
+                leave();
+            }
+            release("the driver stops");
         }
     }
     drop();
@@ -977,5 +911,8 @@ void CPL_PowerDown(DWORD ctx) {
 }
 
 BOOL DllEntry(HINSTANCE inst, DWORD reason, void *reserved) {
+    if (reason == 1) {
+        usb.dll = inst;
+    }
     return TRUE;
 }

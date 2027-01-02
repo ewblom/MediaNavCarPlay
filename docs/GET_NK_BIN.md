@@ -1,8 +1,8 @@
 # Getting NK.BIN from your head unit
 
-**You do not need this to install CarPlay.** It is for finding out why a unit is not supported, for debugging, and for adding support for another version.
+**You do not need this to install CarPlay.** It is for debugging, and for comparing another software version with 7.0.5.
 
-The driver calls the USB software of the unit, `USBware.dll`, at fixed places, so it works with one version of it. That file is part of Windows CE and cannot be copied by itself, but it is inside `NK.BIN`, the system image that every unit keeps as a normal file.
+The driver controls the USB chip itself, so it does not need one version of the USB software of the unit, `USBware.dll`. But it shares the chip with that software, so it helps to know how another version differs. That file is part of Windows CE and cannot be copied by itself, but it is inside `NK.BIN`, the system image that every unit keeps as a normal file.
 
 You need a USB stick (FAT32 or exFAT) and about 10 minutes. Stay parked, with the ignition on.
 
@@ -69,7 +69,7 @@ Plug the stick into your computer and run this in the folder of the project, wit
 python cplay/usbware.py D:\NK.BIN
 ```
 
-It checks that the file is complete, and shows the place, size and checksum of `USBware.dll` and whether the driver knows this version. In another version it also looks for the places that the driver needs.
+It checks that the file is complete, and shows the place, size and checksum of `USBware.dll` and whether that version was tried.
 
 **Helping with another version.** Save what it prints, and attach that text file to an issue:
 
@@ -79,6 +79,6 @@ python cplay/usbware.py D:\NK.BIN > usbware.txt
 
 It has addresses and checksums in it, no software and nothing about you or your car.
 
-**Adding another version.** The numbers of the known version are in [`cplay/usbware_id.h`](../cplay/usbware_id.h), and the places that the driver uses are at the top of [`cplay/cplay.c`](../cplay/cplay.c). For another version, `usbware.py` looks for them. Even when it finds them all, the rest of that version has to be compared and tested before anyone installs it. Changing only the checksum makes the driver call the wrong places, which can freeze the unit.
+**Adding another version.** On a version that nobody tried, the installer says so and lets the owner decide. After a good test, the numbers of that version belong in [`cplay/usbware_id.h`](../cplay/usbware_id.h).
 
 `NK.BIN` is the software of the maker of your unit. Keep it to yourself: do not attach it to an issue or add it to a repository. `usbware.txt` is enough.

@@ -41,7 +41,7 @@ Wired Apple CarPlay for the factory Media Nav head unit, over the normal USB cab
 | Generation | System version | Runs on | This project |
 |---|---|---|---|
 | 1, Media Nav | 4.1.0 or lower | Windows CE | No |
-| **2, Media Nav Evolution** | **5.x to 9.1.3** | **Windows CE** | **7.0.5 works. Other versions: not yet** |
+| **2, Media Nav Evolution** | **5.x to 9.1.3** | **Windows CE** | **7.0.5 works. Other versions: not tried yet** |
 | 3, Media Nav Evolution 2 | 1.0.x | Linux | No, and not needed: it has CarPlay itself |
 
 This is what owners report, not information from the maker. A first generation unit that was converted to Evolution software can show a version such as 7.0.5.MD. That is not supported either.
@@ -49,7 +49,7 @@ This is what owners report, not information from the maker. A first generation u
 **Will it work on mine?**
 
 - **The same software version (7.0.5):** probably, also in other cars with this unit. It has not been tried.
-- **Another version of the second generation**, such as 9.1.3: not without changes. [You can help](docs/GET_NK_BIN.md) to add it. The driver uses fixed places in the unit's USB software. The installer compares that software first, and changes nothing when it is another version.
+- **Another version of the second generation**, such as 9.1.3: nobody tried it yet. The driver only needs the same hardware, so it may work. The installer warns you first and lets you choose. [You can help](docs/GET_NK_BIN.md) by telling how it went. One thing is not known yet: whether that version also starts CarPlay by itself. On 7.0.5 the unit runs `DevHealth60.exe` at every start if that file is there, and CarPlay uses that name. If 9.1.3 does not, it needs another way to start.
 - **A car with a reversing camera:** not tested with a real camera. CarPlay is made to step aside for it.
 
 ## How it works
@@ -66,7 +66,7 @@ flowchart LR
     end
 ```
 
-1. **Connect.** The driver joins the USB software of the unit and switches the iPhone to CarPlay mode.
+1. **Connect.** The driver borrows the USB chip of the unit and switches the iPhone to CarPlay mode.
 2. **Sign in.** The unit already has an Apple chip for iPods. It proves to the iPhone that this is a real accessory.
 3. **Stream.** The iPhone draws the CarPlay screen and sends it as video, with the sound next to it. The program decodes and shows it.
 4. **Send back.** Touches, buttons and the microphone go to the iPhone.
@@ -79,9 +79,10 @@ You need a USB stick (FAT32 or exFAT). Nothing has to be installed on your compu
 
 1. Download `MediaNavCarPlay.zip` from [Releases](https://github.com/ewblom/MediaNavCarPlay/releases) and unpack it on the stick. `ULC2_recovery.exe` has to be in the main folder of the stick.
 2. Plug the stick into the head unit while its menu is on. A window appears: choose **Install**. The first time, the unit makes private keys of its own. That can take a few minutes.
-3. Take out the stick and plug in your iPhone.
+3. Take out the stick and switch the car off. Wait until the screen of the unit is dark, then start the car.
+4. Plug in your iPhone.
 
-Installing adds one program (`\Storage Card3\DevHealth60.exe`) and one folder (`\Storage Card3\CarPlay`). It replaces no factory file, and **Uninstall** in the same window deletes both. On a unit with other software it says so and changes nothing. [Why that window appears by itself](docs/HOW_IT_WORKS.md#starting-and-installing).
+Installing adds one program (`\Storage Card3\DevHealth60.exe`) and one folder (`\Storage Card3\CarPlay`). It replaces no factory file, and **Uninstall** in the same window deletes both. On a software version that nobody tried yet it asks first, and on a unit with other hardware it changes nothing. [Why that window appears by itself](docs/HOW_IT_WORKS.md#starting-and-installing).
 
 ## Build
 
@@ -95,7 +96,7 @@ Only for changing the code:
 
 `python check.py` looks for mistakes in the code and dead links in the documents. GitHub does the same for every change.
 
-**Another software version?** [This guide](docs/GET_NK_BIN.md) shows how to get the system image from your unit and compare it with the version that the driver knows.
+**Another software version?** [This guide](docs/GET_NK_BIN.md) shows how to get the system image from your unit and compare it with the version that was tried.
 
 ## Folders
 

@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.2.0 (2027-01-02)
+
+- **CarPlay starts faster.** The iPhone hung up at the first try, and the second one only came after a pause. Now the first try works.
+- **A new USB driver.** It controls the USB chip itself, without the USB software of the unit. That leaves more of the processor for the picture. The unit gets the chip back for a USB stick or any other device.
+- **Other software versions can try it.** The driver needs the hardware of the Media Nav Evolution, not version 7.0.5. On a version that nobody tried yet, the installer says so and lets you choose.
+- **The report** shows what the driver did.
+- **Installing** ends with a clear last step: let the unit go off completely once.
+
+To update, put the new files on the stick and tap **Install**. Your keys and pairing stay. The driver `cplay.dll` is new, so copy the whole zip and not only the program.
+
 ## 1.1.0 (2027-01-02)
 
 The video chip of the unit now helps with the picture.

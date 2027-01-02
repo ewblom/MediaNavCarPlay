@@ -6,15 +6,17 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent; ZIP = ROOT / "MediaNavCarPlay.zip"
 START = "ULC2_recovery.exe"                                       # the unit starts a program with this name by itself, see docs/HOW_IT_WORKS.md
 DRIVER, PROGRAM = ROOT / "cplay/build/cplay.dll", ROOT / "cpsess/build/cplive.exe"
-README = """MediaNavCarPlay: wired CarPlay for the Media Nav Evolution, software version 7.0.5.
+README = """MediaNavCarPlay: wired CarPlay for the Media Nav Evolution. Tried with software version 7.0.5.
 Experimental and at your own risk. Install and try it only while parked.
 
 1. Unpack this zip on a USB stick (FAT32 or exFAT). ULC2_recovery.exe has to be in the main folder, not in a folder of its own.
 2. Plug the stick into the head unit while its menu is on, and tap Install in the window that appears.
    The first time it makes private keys for your unit. That can take a few minutes.
-3. Take out the stick and plug in your iPhone.
+3. Take out the stick and switch the car off. Wait until the screen of the unit is dark, then start the car.
+4. Plug in your iPhone.
 
-The same window has Uninstall, which deletes everything again. On a unit with other software it changes nothing.
+The same window has Uninstall, which deletes everything again. On a software version that nobody tried yet it asks
+first, and on a unit with other hardware it changes nothing.
 
 Source, explanation and licences: https://github.com/ewblom/MediaNavCarPlay
 """

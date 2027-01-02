@@ -145,12 +145,20 @@ static int remove_all(void) {
 
 #define BUSY_TEXT L"Installing CarPlay\nPlease wait and leave the USB stick in."
 static void box_say(const WCHAR *s);
+static u32 sure; // the owner was told that nobody tried this software version yet
+
+static int driver_says(const WCHAR *dll, DWORD question) {
+    HANDLE h = RegisterDevice(L"CPL", 1, dll, question);
+    if (h) {
+        DeregisterDevice(h);
+    }
+    return h != NULL;
+}
 
 // from: this program on the stick. Next to it is the folder carplay with the other files.
 static const WCHAR *install(const WCHAR *from) {
     WCHAR p[MAX_PATH + 40];
     u32 was = (u32)here(PROGRAM), ran = (u32)runs(), i, ok;
-    HANDLE h;
     // the keys belong to this unit: those that are there already stay
     static const WCHAR *const KEYS[][2] = {{L"carplay\\identity.bin", L"identity.bin"},
                                            {L"carplay\\pairing.bin", L"pairing.bin"},
@@ -163,11 +171,16 @@ static const WCHAR *install(const WCHAR *from) {
         return L"CarPlay is busy\nSwitch the car off and on, then try again.";
     }
     beside(from, L"carplay\\cplay.dll", p);
-    h = here(p) ? RegisterDevice(L"CPL", 1, p, CPL_CHECK_ONLY) : NULL;
-    if (!h) {
-        return L"Not installed\nThis software version of the unit is not supported.";
+    if (!here(p)) {
+        return L"Not installed\nThe folder carplay on the USB stick is not complete.";
     }
-    DeregisterDevice(h);
+    if (!driver_says(p, CPL_CHECK_ONLY)) {
+        return L"Not installed\nThis unit has other hardware and is not supported.";
+    }
+    if (!sure && !driver_says(p, CPL_TRIED)) {
+        sure = 1;
+        return L"Not tried yet on this software version\nTap Install again to try it, or Close to leave it.";
+    }
     beside(from, KEYS[0][0], p);
     if (!here(p) && !here(HOME L"identity.bin")) {
         // before anything is written: this takes long, and the car may be switched off meanwhile
@@ -201,10 +214,11 @@ static const WCHAR *install(const WCHAR *from) {
                             : L"Not installed\nThe files could not be written. Choose Uninstall to clean up.";
     }
     EventModify(quit_event, 2); // 2: not set any more
-    if (ran || !start()) {
-        return L"CarPlay is installed\nTake out the USB stick, then switch the car off and on once.";
+    if (!ran) {
+        start();
     }
-    return L"CarPlay is installed\nTake out the USB stick and plug in your iPhone.";
+    // also when it was started: in the car it took the iPhone only after the unit had been off completely
+    return L"CarPlay is installed\nTake out the stick, and let the unit go off completely once.";
 }
 
 static const WCHAR *uninstall(void) {
@@ -245,8 +259,9 @@ static void box_say(const WCHAR *s) {
 
 // The work has a thread of its own, so that the window still makes room for the camera.
 static DWORD box_work(void *remove) {
+    const u32 was = sure;
     const WCHAR *s = remove ? uninstall() : install(box_state.stick);
-    box_state.state = 2;
+    box_state.state = sure == was ? 2 : 0;
     box_say(s);
     return 0;
 }

@@ -123,6 +123,7 @@ BOOL QueryPerformanceFrequency(LARGE *in_a_second);
 #define MEM_COMMIT     0x1000
 #define MEM_RELEASE    0x8000
 #define PAGE_READWRITE 4
+#define PAGE_NOCACHE   0x200
 
 typedef struct {
     DWORD dwLength, dwMemoryLoad, dwTotalPhys, dwAvailPhys, dwTotalPageFile, dwAvailPageFile, dwTotalVirtual,
@@ -131,6 +132,8 @@ typedef struct {
 
 void *VirtualAlloc(void *at, DWORD size, DWORD how, DWORD protection);
 BOOL VirtualFree(void *at, DWORD size, DWORD how);
+void *AllocPhysMem(DWORD size, DWORD protection, DWORD alignment, DWORD flags, DWORD *physical); // only in a driver
+BOOL FreePhysMem(void *at);
 void GlobalMemoryStatus(MEMORYSTATUS *m);
 HANDLE CreateFileMappingW(HANDLE f, void *security, DWORD protection, DWORD size_high, DWORD size, LPCWSTR name);
 void *MapViewOfFile(HANDLE map, DWORD access, DWORD from_high, DWORD from, u32 n);

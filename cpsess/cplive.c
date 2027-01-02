@@ -59,6 +59,20 @@ static int status(void) {
            got == sizeof driver_status;
 }
 
+// What the driver noted since the last time goes into the report. 1 = there was something
+static int driver_notes(void) {
+    static char t[CPL_TEXT_MAX];
+    DWORD got = 0, i;
+    if (!DeviceIoControl(driver, CPL_TEXT, NULL, 0, t, sizeof t, &got, NULL) || !got) {
+        return 0;
+    }
+    rpt_sec("Driver");
+    for (i = 0; i < got && i < sizeof t; ++i) {
+        rpt_c(t[i]);
+    }
+    return 1;
+}
+
 static int offer(const u8 *p, u32 n);
 #define ON_OFFER(p, n) offer(p, n)
 #define IAP_LISTEN     0
@@ -599,7 +613,8 @@ static int attempt(void) {
     const char *v, *why;
     result_text = L"The connection to the iPhone failed." NEXT;
     run_stage = 0;
-    // Assumed, not proven: the iPhone accepts the empty messages of whole_words. So every other try goes without them.
+    // The pairing service of the iPhone accepts the empty messages of whole_words, but another iOS may not. So every
+    // other try goes without them.
     whole_words = !(tries_left & 1);
     if (!(lock.c = conn_open(62078))) {
         goto end;
@@ -664,6 +679,7 @@ static int attempt(void) {
     rpt_sec("Sign-in and CarPlay session");
     live_stage(L"Starting CarPlay\nIf your iPhone asks, allow it.");
     result_text = L"The sign-in stopped before the end." NEXT;
+    whole_words = 0; // the CarPlay service hangs up at an empty message
     again = session_run(&car);
 end:
     if (car.c) {
@@ -893,6 +909,10 @@ static int next_phone(void) {
         if (quitting()) {
             return 0;
         }
+        // at once, so that the report is complete before somebody puts the stick in or switches the car off
+        if (i % 5 == 0 && installed && driver_notes()) {
+            save();
+        }
         if (i % 5 == 0 && !installed) {
             if (!on_stick(here)) {
                 away = 1;
@@ -969,6 +989,7 @@ static int sessions(void) {
         if (hopeless) {
             return 1;
         }
+        driver_notes();
         if (installed) {
             save();
             // kept apart: the next start of the unit writes a new report
@@ -1153,6 +1174,7 @@ void entry(HINSTANCE inst, HINSTANCE prev, LPCWSTR cmd, i32 show_cmd) {
         }
     }
     if (driver != INVALID_HANDLE_VALUE) {
+        driver_notes();
         CloseHandle(driver);
     }
     rpt_sec("Removing the driver");

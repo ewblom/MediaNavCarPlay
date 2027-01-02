@@ -7,9 +7,10 @@
 #include "wince.h"
 
 #define CPL_VERSION 1
-// RegisterDevice info: compare USBware.dll with the known version, use nothing of it
+// RegisterDevice info: only look whether the driver can work on this unit, use nothing of it
 #define CPL_CHECK_ONLY 0x43504C30u
-#define CPL_FULL       0x43504C31u // RegisterDevice info: join the USB stack
+#define CPL_TRIED      0x43504C32u // the same, and only if this version of USBware.dll was tried in a car
+#define CPL_FULL       0x43504C31u // RegisterDevice info: wait for the iPhone
 #define CPL_CODE(n)    ((0x22u << 16) | ((0x900u + (n)) << 2))
 #define CPL_STATUS     CPL_CODE(0) // out: CplStatus
 #define CPL_READ       CPL_CODE(1) // in: CplIo, out: at least CPL_BUF bytes. Returns one USB transfer
@@ -18,7 +19,10 @@
 #define CPL_NOTES CPL_CODE(3)
 // Lets the iPhone go and takes it again, as if it had been plugged in once more: a new session number, a new set-up.
 // Fails with 1167 without an iPhone
-#define CPL_AGAIN    CPL_CODE(4)
+#define CPL_AGAIN CPL_CODE(4)
+// out: what the driver noted since the last time, as text
+#define CPL_TEXT     CPL_CODE(5)
+#define CPL_TEXT_MAX 4096u
 #define CPL_BUF      16384u
 #define CPL_WAIT_MAX 10000u // longest wait of one read, in ms
 
