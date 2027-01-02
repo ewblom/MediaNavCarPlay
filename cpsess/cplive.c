@@ -78,7 +78,6 @@ static int trust_late(u32 t0);
 #include "sound.c"
 
 static WCHAR home[MAX_PATH + 1]; // this program, as started: \\MD\\carplay\\...\\cpsess.exe
-static int final_report;
 
 static void beside(const WCHAR *exe, const WCHAR *name, WCHAR *to) {
     i32 i, last = 0;
@@ -1160,7 +1159,7 @@ void entry(HINSTANCE inst, HINSTANCE prev, LPCWSTR cmd, i32 show_cmd) {
     removed = DeregisterDevice(h);
     rpt_s(removed ? "removed" : "REMOVE FAILED");
     rpt_nl();
-    for (final_report = 1, k = 0, ok = FALSE; k < 3 && !ok; ++k) {
+    for (k = 0, ok = FALSE; k < 3 && !ok; ++k) {
         for (i = 0; i < 30 && !(ok = save()); ++i) {
             Sleep(500);
         }

@@ -12,8 +12,8 @@
 #define TCP_TX  24576u
 #define TCP_WIN 65535u
 // the video: only two or three pictures may be on their way
-#define WINDOW(c) ((c)->lport == 7100 ? 24576u : TCP_WIN)
-#define MSS       1440u
+#define WINDOW_OF(c) ((c)->lport == 7100 ? 24576u : TCP_WIN)
+#define MSS          1440u
 
 enum {
     T_FREE,
@@ -367,7 +367,7 @@ static void waited(Tcp *c, int mid) {
 // How much the other side may send. When we are full the limit stays where it was: what we once allowed is never taken
 // back.
 static u32 tcp_win(Tcp *c) {
-    u32 w = WINDOW(c), all = w;
+    u32 w = WINDOW_OF(c), all = w;
     if (air_full(c->app)) {
         w = c->edge - c->rcv;
         if ((i32)w < 0) {

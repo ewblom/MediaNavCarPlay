@@ -1650,11 +1650,11 @@ static void clock_answer(const u8 *p) {
     u32 trip;
     ntp_now(b);
     t4 = ntp_at(b);
-    if (t4 - t1 >> 32) {
+    if ((t4 - t1) >> 32) {
         return;
     }
     // in 1 / 65536 seconds
-    trip = (u32)(t4 - t1 >> 16);
+    trip = (u32)((t4 - t1) >> 16);
     if (clock_best && trip > clock_best + 200) {
         clock_best += 20;
         return;

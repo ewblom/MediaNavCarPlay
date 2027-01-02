@@ -93,6 +93,8 @@ Only for changing the code:
 
 `python make_stick.py D:` builds what changed and puts it on the stick in drive D:. `python make_stick.py zip` makes the zip instead. By hand: `python cplay/build.py` and `python cpsess/build.py`.
 
+`python check.py` looks for mistakes in the code and dead links in the documents. GitHub does the same for every change.
+
 **Another software version?** [This guide](docs/GET_NK_BIN.md) shows how to get the system image from your unit and compare it with the version that the driver knows.
 
 ## Folders

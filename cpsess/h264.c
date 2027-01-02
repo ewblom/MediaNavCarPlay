@@ -1039,6 +1039,11 @@ static void neighbours_smooth(u8 *z, const u8 *q, int left, int top, int corner)
 APART void predict_small(u8 *p, int n, int mode, int left, int top, int corner, int right) {
     u8 smooth[16 + 20], raw[16 + 20], *z = smooth + 16, *q = n == 8 ? raw + 16 : z;
     int i, sum = 0;
+#ifdef __clang_analyzer__
+    // it cannot see that modes_allowed refuses the modes whose neighbours are missing
+    memset(smooth, 0, sizeof smooth);
+    memset(raw, 0, sizeof raw);
+#endif
     if (top) {
         *(Loose *)(q + 1) = *(const Loose *)(p - TILE);
         *(Loose *)(q + 5) = *(const Loose *)(p - TILE + 4);

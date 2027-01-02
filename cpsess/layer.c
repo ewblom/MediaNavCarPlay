@@ -10,7 +10,6 @@
 //
 // Copyright (c) 2026 ewblom. Licence: GPL-3.0, see the file LICENSE. Sources of others: THIRD_PARTY_NOTICES.md.
 
-
 #define LAYER       1u
 #define LAYER_BYTES (WIDTH * HEIGHT * 2)
 // priority 1, 16 bits a pixel (565), and the first pixel in the low half of a word, as the driver sets it for the

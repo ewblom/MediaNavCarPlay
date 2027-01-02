@@ -6,7 +6,6 @@
 //
 // Copyright (c) 2026 ewblom. Licence: GPL-3.0, see the file LICENSE. Sources of others: THIRD_PARTY_NOTICES.md.
 
-
 #define BUSY_THREADS 600u
 #define BUSY_SHOWN   8u
 
