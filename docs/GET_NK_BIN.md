@@ -12,8 +12,8 @@ You need a USB stick (FAT32 or exFAT) and about 10 minutes. Stay parked, with th
 ```mermaid
 flowchart LR
     A["Settings<br/>System<br/>System version"] --> B["Touch the<br/>5 places"]
-    B --> C["Code 0362<br/>OK"]
-    C --> D["Code 6971<br/>OK"]
+    B --> C["First code<br/>OK"]
+    C --> D["Second code<br/>OK"]
     D --> E["Windows desktop"]
     E --> F["Copy NK.BIN<br/>to the stick"]
     F --> G["Car off and on"]
@@ -32,13 +32,23 @@ A keypad appears after the fifth. If it doesn't, start again at 1.
 
 ## 2. Open the Windows desktop
 
-| Step | Type | Then | What it does |
-|---|---|---|---|
-| 1 | `0362` | OK | Turns test mode on |
-| 2 | | Delete the four digits | |
-| 3 | `6971` | OK | Closes the menu and opens the Windows desktop |
+The codes depend on the software version, which is on the screen you just opened.
 
-`0362` is a switch: the second time it turns test mode **off** again. If `6971` does nothing, enter `0362` once more and then `6971`. Do not try other codes, because some of them change settings.
+| Software version | First code | Second code |
+|---|---|---|
+| up to 8.0.5 | `0362` | `6971` |
+| 9.1.1 and 9.1.3 | `2383` | `9065` |
+
+1. Type the first code and tap **OK**. It turns test mode on.
+2. Delete the four digits.
+3. Type the second code and tap **OK**. It closes the menu and opens the Windows desktop.
+
+The first code is a switch: the second time it turns test mode **off** again. If the second code does nothing, enter the first one once more and then the second.
+
+The codes for 9.1.1 and 9.1.3 come from owners and were [used on a unit with 9.1.3](https://github.com/EllieCZSK/medianav-android-auto/blob/HEAD/docs/phase0-on-the-car.md) by another project. We have not tried them. According to them, 9.1.x may also need an empty file named `mcmtest_activate_4nng.ini` in the main folder of the USB stick, plugged in before you type the codes.
+
+> [!WARNING]
+> Do not try other codes. If a window named **MicomManager** opens, touch nothing in it: one of its buttons erases all settings. Switch the car off and on.
 
 ## 3. Copy NK.BIN to the stick
 
@@ -59,8 +69,16 @@ Plug the stick into your computer and run this in the folder of the project, wit
 python cplay/usbware.py D:\NK.BIN
 ```
 
-It checks that the file is complete, and shows the place, size and checksum of `USBware.dll` and whether the driver knows this version.
+It checks that the file is complete, and shows the place, size and checksum of `USBware.dll` and whether the driver knows this version. In another version it also looks for the places that the driver needs.
 
-**Adding another version.** The numbers of the known version are in [`cplay/usbware_id.h`](../cplay/usbware_id.h), and the places that the driver uses are at the top of [`cplay/cplay.c`](../cplay/cplay.c). For another version, all of those have to be found again. Changing only the checksum makes the driver call the wrong places, which can freeze the unit.
+**Helping with another version.** Save what it prints, and attach that text file to an issue:
 
-`NK.BIN` is the software of the maker of your unit. Keep it to yourself: do not share it or add it to a repository. When you report a version, the lines that `usbware.py` prints are enough.
+```
+python cplay/usbware.py D:\NK.BIN > usbware.txt
+```
+
+It has addresses and checksums in it, no software and nothing about you or your car.
+
+**Adding another version.** The numbers of the known version are in [`cplay/usbware_id.h`](../cplay/usbware_id.h), and the places that the driver uses are at the top of [`cplay/cplay.c`](../cplay/cplay.c). For another version, `usbware.py` looks for them. Even when it finds them all, the rest of that version has to be compared and tested before anyone installs it. Changing only the checksum makes the driver call the wrong places, which can freeze the unit.
+
+`NK.BIN` is the software of the maker of your unit. Keep it to yourself: do not attach it to an issue or add it to a repository. `usbware.txt` is enough.

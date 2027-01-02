@@ -6,5 +6,5 @@ Kernel driver (`cplay.dll`, device `CPL1:`) that joins the USB software of the h
 |---|---|
 | `cplay.c`, `cplay.h` | The driver and its interface |
 | `usbware_id.h` | The version of `USBware.dll` that the driver knows |
-| `usbware.py` | Shows which version is in an `NK.BIN`. Only for work on other versions |
+| `usbware.py` | Shows which version is in an `NK.BIN`, and looks for the places that the driver needs in another version |
 | `build.py` | Builds `cplay.dll` |
