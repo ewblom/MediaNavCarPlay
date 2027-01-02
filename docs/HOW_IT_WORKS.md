@@ -52,6 +52,23 @@ The keys of both pairings are kept, so later connections need no questions.
 
 **iPhone plugged in before the car starts.** The unit's own iPod driver is ready first and takes the iPhone. The USB code offers a device to other drivers only when it is plugged in, so our driver takes it over once, right after it starts. For the iPhone and the iPod driver that looks like unplugging and plugging in again.
 
+## When the connection fails
+
+CarPlay repairs its own connection. The cable stays in.
+
+| What goes wrong | What happens |
+|---|---|
+| One byte arrives damaged over USB | It is found with the check of the message, and repaired |
+| The iPhone breaks off, or does not answer | New connections over the same link, for up to 30 seconds |
+| That does not help, or CarPlay ends although the cable is in | The driver lets the iPhone go and takes it again, like unplugging and plugging in. At most 3 times in a row |
+| The iPhone does not switch to CarPlay mode | It is asked again, 3 times. After that the unit uses it as an iPod |
+| The iPhone is locked, or waits for "Trust" | The menu of the car comes back after about half a minute. CarPlay opens as soon as the iPhone goes on |
+| Another iPhone, or a pairing that no longer works | It pairs again |
+| The program hangs | It is ended after a minute without a sign of life, and starts again |
+| Nothing helps within about 2 minutes | A message for 6 seconds, then the menu of the car. The next plug-in starts from the beginning |
+
+After a refused "Trust" it does not ask again until the next plug-in.
+
 ## Picture
 
 ```mermaid

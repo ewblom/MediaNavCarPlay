@@ -103,7 +103,7 @@ typedef void (*Done)(Xfer *, void *priv, u32 status);
 // handle of the global lock, 0 until the stack has started
 #define STACK_LOCK         (*(volatile u32 *)0xC0AF4C4C)
 #define STACK_FIRST        (*(Drv *volatile *)0xC0AF4C60) // the drivers
-#define STACK_DRIVERS      (*(volatile u32 *)0xC0AF4C64) // end of the driver list, same
+#define STACK_DRIVERS      (*(volatile u32 *)0xC0AF4C64)  // end of the driver list, same
 #define dev_configs(d)     (((const u8 *)(d))[0x51])
 #define dev_ifaces(d)      (*(Iface **)((u8 *)(d) + 0x3C))
 #define dev_config_desc(d) (*(const u8 **)((u8 *)(d) + 0x54))
@@ -495,6 +495,13 @@ static u32 ncm_open(u32 n, Iface *control, Iface *data) {
     return arm(&sound.ch[CPL_NCM_A + n]);
 }
 
+#define E_INVALID 87
+#define E_SMALL   122
+#define E_IN_USE  170
+#define E_GONE    1167
+#define E_IO      1117
+#define E_TIME    1460
+
 static i32 cp_match(Node *node) {
     const Ivars *v = node_ivars(node);
     if (!v || sound.closing || sound.node || v->vid != 0x5AC || (v->pid & 0xFFF0) != 0x12A0 || v->config != -1 ||
@@ -625,18 +632,25 @@ static void take_over(void) {
     }
 }
 
+// The same for our own iPhone, when a program could not get any further with it
+static DWORD again(void) {
+    DWORD e = E_GONE;
+    usb_lock();
+    if (sound.node && !sound.attaching && !sound.taking && !sound.closing) {
+        sound.taking = 1;
+        usb_offer_again(sound.node);
+        sound.taking = 0;
+        e = 0;
+    }
+    usb_unlock();
+    return e;
+}
+
 // ---- programs -------------------------------------------------------------------------------------------------------
 static BOOL fail(DWORD e) {
     SetLastError(e);
     return FALSE;
 }
-
-#define E_INVALID 87
-#define E_SMALL   122
-#define E_IN_USE  170
-#define E_GONE    1167
-#define E_IO      1117
-#define E_TIME    1460
 
 static int live(const CplIo *q) {
     return sound.st.state == CPL_S_READY && q->session == sound.st.session && (sound.st.pipes >> q->pipe & 1) &&
@@ -793,6 +807,12 @@ BOOL CPL_IOControl(DWORD ctx, DWORD code, u8 *in, DWORD inlen, u8 *out, DWORD ou
             *ret = sizeof k;
         }
         return TRUE;
+    }
+    if (code == CPL_AGAIN && sound.full) {
+        InterlockedIncrement(&sound.users);
+        e = again();
+        InterlockedDecrement(&sound.users);
+        return e ? fail(e) : TRUE;
     }
     if (!sound.full || !in || inlen != sizeof q || (code != CPL_READ && code != CPL_WRITE)) {
         return fail(E_INVALID);

@@ -19,6 +19,7 @@
 #define RUNS     L"cplive runs" // exists as long as CarPlay runs
 #define QUIT     L"cplive quit" // set: the installed program shall end
 #define REPORT   WNAME L"_report.txt"
+#define FAILED   WNAME L"_failed.txt" // of the last start without a picture
 #define FILE_MAX (2u << 20)
 #define GOOD_MS  10000u
 #define TRIES    3
@@ -26,7 +27,6 @@
 #define BOX_H    300
 #define BOX_X    ((i32)(WIDTH - BOX_W) / 2)
 #define BOX_Y    ((i32)(HEIGHT - BOX_H) / 2)
-
 
 static HANDLE quit_event;
 
@@ -128,7 +128,7 @@ static int stopped(void) {
 // 1 = nothing of ours is left. Files that are not ours stay.
 static int remove_all(void) {
     static const WCHAR *const NAMES[] = {L"new.exe",     L"cplay.dll",  L"identity.bin", L"pairing.bin",
-                                         L"airplay.bin", L"starts.bin", REPORT};
+                                         L"airplay.bin", L"starts.bin", REPORT,          FAILED};
     WCHAR p[MAX_PATH + 40];
     u32 i;
     // first the one that the unit starts
@@ -308,7 +308,7 @@ static i32 box_proc(HWND h, u32 m, u32 wp, i32 lp) {
 }
 
 // For the developer: each report of the installed program gets a name of its own on the stick.
-static void report_out(const WCHAR *stick) {
+static int report_out(const WCHAR *stick, const WCHAR *report) {
     WCHAR name[] = L"carplay\\report_1.txt", p[MAX_PATH + 40];
     const u32 digit = sizeof L"carplay\\report_" / 2 - 1;
     for (; name[digit] < '9'; ++name[digit]) {
@@ -317,7 +317,7 @@ static void report_out(const WCHAR *stick) {
             break;
         }
     }
-    copied(HOME REPORT, stick, name);
+    return here(report) && copied(report, stick, name);
 }
 
 // from: this program on the stick
@@ -333,7 +333,10 @@ static void installer(const WCHAR *from) {
     if (h || !file_data || !check_data) {
         return;
     }
-    report_out(from);
+    report_out(from, HOME REPORT);
+    if (report_out(from, HOME FAILED)) {
+        DeleteFileW(HOME FAILED); // once is enough
+    }
     box_state.stick = from;
     box_state.text = here(PROGRAM) ? L"CarPlay is installed\nInstall again to update, or remove it."
                                    : L"CarPlay\nDo you want to install CarPlay on this unit?";

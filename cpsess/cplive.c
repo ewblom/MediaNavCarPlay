@@ -12,6 +12,7 @@
 #define REPORT_SIZE 262144 // several sessions
 #include "report.h"
 #include <string.h>
+#define MBEDTLS_ALLOW_PRIVATE_ACCESS // message_repair in lock.c looks inside the library
 #include "mbedtls/ssl.h"
 #include "mbedtls/pk.h"
 #include "mbedtls/x509_crt.h"
@@ -24,10 +25,13 @@
 #include "mbedtls/base64.h"
 #include "mbedtls/pem.h"
 #include "mbedtls/memory_buffer_alloc.h"
-#define TRUST_MS   90000u
-#define OFFER_MS   60000u // the iPhone may ask its owner first
-#define CONNECT_MS 60000u
-#define PICTURE_MS 45000u // since the last request, and three times that in all
+#include "ssl_misc.h"
+// In the car the iPhone connects within 0.3 seconds, and the first picture comes within 5. Only for the first time it
+// may ask its owner in between, see OWNER.
+#define TRUST_MS   45000u
+#define OFFER_MS   30000u // the iPhone may ask its owner first
+#define CONNECT_MS 20000u
+#define PICTURE_MS 20000u // since the last request, and three times that in all
 #define STILL_MS   4000u  // first without touching, then swiping: that gives the hardest pictures
 #define RECORD_MS  20000u
 #define SWIPE_MS   1200u
@@ -35,8 +39,13 @@
 static HANDLE driver = INVALID_HANDLE_VALUE;
 static CplStatus driver_status;
 
+static volatile u32 live_beat; // the last sign of life of the thread that talks to the iPhone
+
 static BOOL io(DWORD code, u32 pipe, u32 wait, void *data, u32 n, DWORD *got) {
     CplIo q;
+    if (pipe == CPL_MUX) {
+        live_beat = GetTickCount(); // only that thread uses this pipe
+    }
     q.session = driver_status.session;
     q.pipe = pipe;
     q.wait_ms = wait;
@@ -53,6 +62,8 @@ static int status(void) {
 static int offer(const u8 *p, u32 n);
 #define ON_OFFER(p, n) offer(p, n)
 #define IAP_LISTEN     0
+static int trust_late(u32 t0);
+#define TRUST_LATE(t0) trust_late(t0)
 #include "mux.c"
 #include "lock.c"
 #include "chip.c"
@@ -291,13 +302,43 @@ static u32 age(u32 t) {
     return GetTickCount() - t;
 }
 
-static volatile u32 live_beat; // the last sign of life of a session that runs without a time limit
 #define HURRY (live.down || touch_queue.n || slide.left || mic_state.on)
 // Every request to the driver costs time that the decoder needs. During a session the control service has little to
 // say, so one look in a while is enough. And the network is asked once per round, with a wait: data ends that at once.
 #define CONTROL_MS 50u
 #define ROUND_MS   10u
 #define QUICK_MS   4u // a finger or the microphone cannot wait long
+
+#define OWNER (new_pairing || own_identity.fresh || !own_identity.phones ? 3u : 1u)
+
+static u32 t_plug; // since when the iPhone is there, or since its owner was last needed
+
+// The iPhone waits for its owner, perhaps locked in a pocket. That may last as long as it likes: the menu of the car
+// comes back meanwhile, and CarPlay opens as soon as the iPhone goes on.
+static int put_away; // by owner_wait, not by the driver of the car
+
+static void owner_wait(void) {
+    t_plug = GetTickCount();
+    live_stage(L"Waiting for your iPhone\nUnlock it. If it asks, allow the connection.");
+    if (!live.hidden && age(live.t_front) > OFFER_MS) {
+        put_away = 1;
+        live_show(0);
+    }
+}
+
+static void owner_done(void) {
+    if (put_away) {
+        put_away = 0;
+        live_show(1);
+    }
+}
+
+static int trust_late(u32 t0) {
+    if (age(t0) > TRUST_MS) {
+        owner_wait();
+    }
+    return live.leave;
+}
 
 static const char *play(void) {
     u32 hello = 0, note = 0, control = 0, said = 0, open;
@@ -330,8 +371,15 @@ static const char *play(void) {
         if (airplay.t_connect) {
             offer_state.want = 0; // another offer during the session changes nothing
         }
-        if (run_stage == A_OK && offer_state.want && !start_session()) {
-            return "the start could not be sent";
+        if (run_stage == A_OK && offer_state.want) {
+            if (!offer_state.t_start) {
+                offer_state.t_offer = GetTickCount(); // it may have said "not now" long before
+                live_stage(L"Starting CarPlay\nIf your iPhone asks, allow it.");
+                owner_done();
+            }
+            if (!start_session()) {
+                return "the start could not be sent";
+            }
         }
         open = net_count.first ? net_count.first : net.first_tx;
         // An iPhone may miss its own first try while the network is still closed. Then it waits for a second start.
@@ -356,13 +404,13 @@ static const char *play(void) {
             rpt_nl();
         }
         if (run_stage == A_OK && !offer_state.t_start && age(iap_heard) > OFFER_MS) {
-            return offer_state.t_offer ? "CarPlay stayed switched off" : "no offer came";
+            owner_wait();
         }
-        if (offer_state.t_start && !airplay.t_connect && age(offer_state.t_offer) > CONNECT_MS + 15000) {
+        if (offer_state.t_start && !airplay.t_connect && age(offer_state.t_offer) > OWNER * CONNECT_MS + 15000) {
             return "the iPhone did not connect";
         }
         if (airplay.t_connect && !video.frames &&
-            (age(airplay.t_active) > PICTURE_MS || age(airplay.t_connect) > 3 * PICTURE_MS)) {
+            (age(airplay.t_active) > OWNER * PICTURE_MS || age(airplay.t_connect) > 3 * OWNER * PICTURE_MS)) {
             return "no picture came";
         }
         live_beat = GetTickCount();
@@ -403,23 +451,46 @@ static void when(const char *what, u32 t) {
     }
 }
 
-static void session_run(Stream *car) {
+// Sometimes the iPhone breaks off within two seconds, at any step before the sign-in is done, and the reason is not
+// known. New connections over the same USB link may work then, after a pause.
+#define ATTEMPTS   5u
+#define STOP_ASKED live.leave
+static u32 tries_left;
+static int declined; // by its owner: then not again before the next plug-in
+// When all tries over one link fail, or the session ends although the cable is still in, the driver lets the iPhone go
+// and takes it again, as if somebody had plugged it in once more. Not for ever: then the screen says what to do.
+#define ROUNDS   3u
+#define LIMIT_MS 120000u
+#define LINK_MS  30000u // no new try over the same link after that: a new link promises more
+#define LONG_MS  60000u // CarPlay ran so long: what happens now is a new trouble
+static u32 rounds;
+#define LAST_ROUND (rounds == ROUNDS)
+
+// 1 = the iPhone broke off before the sign-in was done, and there are tries left
+static int session_run(Stream *car) {
     HANDLE t;
     const char *why;
     u32 i;
     if (!(t = net_start())) {
         result_text = L"The network over USB did not start." NEXT;
-        return;
+        return 0;
     }
     if (!iap_begin(car)) {
         net_end(t);
-        return;
+        return 1;
     }
     bio_wait = 0;
     why = play();
     bio_wait = 100;
     for (i = 0; i < TCPS; ++i) {
         tcp_reset((int)i);
+    }
+    if (why && tries_left && run_stage < A_OK && age(iap_t0) < 15000) {
+        rpt_s("STOPPED: ");
+        rpt_s(why);
+        rpt_nl();
+        net_end(t);
+        return 1;
     }
     rpt_sec("Result");
     if (why) {
@@ -517,27 +588,96 @@ static void session_run(Stream *car) {
     }
     Sleep(200);
     net_end(t);
+    return 0;
 }
 
-// In one run in the car the iPhone broke off the encryption for no reason that we know. A new connection gets a second
-// try.
-static int session2(Stream *s) {
-    int r = session(s);
-    if (r || mux.dead) {
-        return r;
+// From the first connection to the end of the session. 1 = broken off early, worth another try
+static int attempt(void) {
+    static Stream lock, car;
+    static u32 failures;
+    u32 n;
+    int r, again = 1;
+    const char *v, *why;
+    result_text = L"The connection to the iPhone failed." NEXT;
+    run_stage = 0;
+    // Assumed, not proven: the iPhone accepts the empty messages of whole_words. So every other try goes without them.
+    whole_words = !(tries_left & 1);
+    if (!(lock.c = conn_open(62078))) {
+        goto end;
     }
-    stream_close(s);
-    rpt_s("trying once more");
+    ask("GetValue");
+    a_str("Key", "ProductVersion", 14);
+    if (!answer(&lock)) {
+        goto end;
+    }
+    v = value("Value", &n);
+    rpt_s("iOS ");
+    if (v) {
+        clean((const u8 *)v, n > 12 ? 12 : n);
+    }
     rpt_nl();
-    Sleep(500);
-    return (s->c = conn_open(62078)) ? session(s) : 0;
+    rpt_sec("Pairing and encryption");
+    live_stage(L"Connecting\nKeep your iPhone unlocked. If it asks, tap Trust.");
+    r = -1;
+    if (phone_key_length) {
+        rpt_s("pairing.bin found");
+        rpt_nl();
+        r = session(&lock);
+        if (r < 0) {
+            rpt_s("the iPhone does not know this pairing any more");
+            rpt_nl();
+        }
+        failures = r ? 0 : failures + 1;
+        if (LAST_ROUND && failures >= 3) {
+            rpt_s("the saved pairing never works: next time a new one");
+            rpt_nl();
+            phone_key_length = 0;
+        }
+    }
+    if (r < 0) {
+        result_text = L"Pairing with the iPhone failed." NEXT;
+        why = pair(&lock);
+        if (why) {
+            declined = !strcmp(why, "denied") || !strcmp(why, "refused") || !strcmp(why, "no tap");
+            again = !declined;
+            if (!strcmp(why, "denied")) {
+                result_text = L"Trust was declined on the iPhone." NEXT;
+            }
+            if (!strcmp(why, "no tap")) {
+                result_text = L"Nobody tapped Trust on the iPhone." NEXT;
+            }
+            goto end;
+        }
+        owner_done();
+        r = session(&lock);
+        again = !r;
+    }
+    result_text = L"Paired, but the encrypted connection failed." NEXT;
+    if (r <= 0) {
+        goto end;
+    }
+    result_text = L"Encryption works, but the CarPlay service did not start." NEXT;
+    if (!service(&lock, &car, "com.apple.carkit.service")) {
+        goto end;
+    }
+    rpt_s("com.apple.carkit.service is open");
+    rpt_nl();
+    rpt_sec("Sign-in and CarPlay session");
+    live_stage(L"Starting CarPlay\nIf your iPhone asks, allow it.");
+    result_text = L"The sign-in stopped before the end." NEXT;
+    again = session_run(&car);
+end:
+    if (car.c) {
+        stream_close(&car);
+    }
+    if (lock.c) {
+        stream_close(&lock);
+    }
+    return again && !mux.dead;
 }
 
 static void run(void) {
-    static Stream lock, car;
-    u32 i, n, t0;
-    int r;
-    const char *v, *why;
+    u32 i, t0, wait = 1000, session_number;
     size_t used = 0, blocks = 0;
     rpt_sec("Waiting for the iPhone (90 seconds)");
     for (i = 0; i < 450; ++i) {
@@ -578,74 +718,22 @@ static void run(void) {
     }
     rpt_s("usbmux is up");
     rpt_nl();
-    if (!(lock.c = conn_open(62078))) {
-        goto end;
-    }
-    ask("GetValue");
-    a_str("Key", "ProductVersion", 14);
-    if (!answer(&lock)) {
-        goto end;
-    }
-    v = value("Value", &n);
-    rpt_s("iOS ");
-    if (v) {
-        clean((const u8 *)v, n > 12 ? 12 : n);
-    }
-    rpt_nl();
-    rpt_sec("Pairing and encryption");
-    live_stage(L"Connecting\nKeep your iPhone unlocked. If it asks, tap Trust.");
-    r = -1;
-    if (phone_key_length) {
-        rpt_s("pairing.bin found");
+    session_number = driver_status.session;
+    block_number = repaired = 0;
+    for (tries_left = ATTEMPTS - 1; attempt() && tries_left && age(t0) < LINK_MS; --tries_left, wait *= 2) {
+        rpt_s("the iPhone broke off: new connections after ");
+        rpt_u(wait);
+        rpt_s(" ms, tries left ");
+        rpt_u(tries_left);
         rpt_nl();
-        r = session2(&lock);
-        if (r < 0) {
-            rpt_s("the iPhone does not know this pairing any more");
-            rpt_nl();
+        live_stage(L"Connecting");
+        for (i = 0; i < wait && !STOP_ASKED; i += 100) {
+            Sleep(100);
         }
-    }
-    if (r < 0) {
-        result_text = L"Pairing with the iPhone failed." NEXT;
-        why = pair(&lock);
-        if (why) {
-            if (!strcmp(why, "denied")) {
-                result_text = L"Trust was declined on the iPhone." NEXT;
-            }
-            if (!strcmp(why, "no tap")) {
-                result_text = L"Nobody tapped Trust on the iPhone." NEXT;
-            }
-            goto end;
+        // unplugged meanwhile: what is plugged in now gets a session of its own
+        if (STOP_ASKED || !status() || driver_status.state != CPL_S_READY || driver_status.session != session_number) {
+            break;
         }
-        r = session2(&lock);
-    }
-    result_text = L"Paired, but the encrypted connection failed." NEXT;
-    if (r <= 0) {
-        goto end;
-    }
-    result_text = L"Encryption works, but the CarPlay service did not start." NEXT;
-    if (!service(&lock, &car, "com.apple.carkit.service")) {
-        if (mux.dead) {
-            goto end;
-        }
-        stream_close(&car);
-        rpt_s("trying once more");
-        rpt_nl();
-        if (!service(&lock, &car, "com.apple.carkit.service")) {
-            goto end;
-        }
-    }
-    rpt_s("com.apple.carkit.service is open");
-    rpt_nl();
-    rpt_sec("Sign-in and CarPlay session");
-    live_stage(L"Starting CarPlay\nIf your iPhone asks, allow it.");
-    result_text = L"The sign-in stopped before the end." NEXT;
-    session_run(&car);
-end:
-    if (car.c) {
-        stream_close(&car);
-    }
-    if (lock.c) {
-        stream_close(&lock);
     }
     status();
     rpt_s("time ");
@@ -654,6 +742,9 @@ end:
     rpt_u(driver_status.last_error);
     rpt_nl();
     mbedtls_memory_buffer_alloc_max_get(&used, &blocks);
+    rpt_s("damaged bytes in encrypted messages: repaired ");
+    rpt_u(repaired);
+    rpt_nl();
     rpt_s("memory for encryption: at most ");
     rpt_u(used);
     rpt_s(" bytes");
@@ -676,14 +767,69 @@ static const WCHAR *sad_text(const WCHAR *s) {
     return t;
 }
 
+static int stay_away;      // the menu of the car was in front when the session ended: it stays there
+static u32 plugged, by_us; // the session numbers of the driver: of the iPhone now, and of our last plug-in by software
+
+static int plug_again(const char *reason) {
+    DWORD got;
+    BOOL ok = DeviceIoControl(driver, CPL_AGAIN, NULL, 0, NULL, 0, &got, NULL);
+    rpt_s(reason);
+    rpt_s(ok ? ": plugged in again by software" : ": it could not be plugged in by software, error ");
+    if (!ok) {
+        rpt_u(GetLastError());
+    }
+    rpt_nl();
+    if (ok && status()) {
+        by_us = driver_status.session;
+    }
+    return ok;
+}
+
+// 1 = the iPhone was plugged in again by software, so a new session follows
+static int once_more(void) {
+    u32 i;
+    if (live.leave || declined) {
+        return 0;
+    }
+    if (live.shown) {
+        t_plug = GetTickCount();
+        if (age(draw.t_first) > LONG_MS) {
+            rounds = 0;
+        }
+    }
+    if (LAST_ROUND || age(t_plug) >= LIMIT_MS) {
+        return 0;
+    }
+    // when the cable is pulled out, the data ends first and the driver hears of it a moment later
+    for (i = 0; i < 15; ++i) {
+        if (!status() || driver_status.session != plugged || driver_status.state == CPL_S_WAITING) {
+            return 0;
+        }
+        Sleep(100);
+    }
+    ++rounds;
+    stay_away = live.hidden && !put_away;
+    return plug_again("the iPhone is still there");
+}
+
 static DWORD work(void *x) {
+    u32 i;
+    put_away = 0;
     if (live_start()) {
+        if (stay_away) {
+            stay_away = 0;
+            live_show(0);
+        }
         sound_start();
         run();
-        if (!live.shown && !live.leave) {
+        // the message goes as soon as the iPhone is unplugged
+        if (!once_more() && !live.shown && !live.leave) {
             live.sad = 1;
             live_stage(sad_text(result_text));
-            Sleep(6000);
+            owner_done();
+            for (i = 0; i < 60 && status() && driver_status.session == plugged; ++i) {
+                Sleep(100);
+            }
         }
     } else {
         result_text = L"The picture could not be prepared." NEXT;
@@ -694,8 +840,7 @@ static DWORD work(void *x) {
     return 0;
 }
 
-// Before the first picture there is a limit of 8 minutes. After that CarPlay runs as long as you like, and only a
-// program without a sign of life is stuck.
+// CarPlay runs as long as you like. Only a program without a sign of life is stuck.
 static DWORD finish(HANDLE t) {
     u32 t0 = GetTickCount(), saved = 0;
     while (WaitForSingleObject(t, 1000)) {
@@ -708,7 +853,7 @@ static DWORD finish(HANDLE t) {
             saved = 1;
             save();
         }
-        if (live_beat && live.shown ? age(live_beat) > 60000 : age(t0) > 480000) {
+        if (age(live_beat ? live_beat : t0) > 60000) {
             return 1;
         }
     }
@@ -717,8 +862,8 @@ static DWORD finish(HANDLE t) {
 
 // Waits for an iPhone that had no session yet. 0 = the stick was away and is back: time to save
 static int next_phone(void) {
-    static u32 had, away;
-    u32 i;
+    static u32 away;
+    u32 i, t_switch = 0;
     for (i = 0;; ++i) {
         if (!status()) {
             rpt_s("the driver does not answer any more");
@@ -726,9 +871,24 @@ static int next_phone(void) {
             return 0;
         }
         if ((driver_status.state == CPL_S_READY || driver_status.state == CPL_S_CONFIG_FAILED) &&
-            driver_status.session != had) {
-            had = driver_status.session;
+            driver_status.session != plugged) {
+            plugged = driver_status.session;
+            if (plugged != by_us) {
+                rounds = 0;
+                declined = 0;
+                t_plug = GetTickCount();
+            }
             return 1;
+        }
+        // It was asked for the CarPlay mode, and comes back in it within a moment. If not, the driver asks again, and
+        // after three times leaves the iPhone to the factory's program.
+        if (driver_status.state != CPL_S_SWITCHING && driver_status.state != CPL_S_REFUSED) {
+            t_switch = 0;
+        } else if (!t_switch) {
+            t_switch = GetTickCount() | 1;
+        } else if (age(t_switch) > 5000) {
+            t_switch = 0;
+            plug_again("no CarPlay mode");
         }
         brake_good();
         if (quitting()) {
@@ -812,6 +972,10 @@ static int sessions(void) {
         }
         if (installed) {
             save();
+            // kept apart: the next start of the unit writes a new report
+            if (!live.shown && !live.leave) {
+                store(home, FAILED, report_text, report_length);
+            }
         }
         if (live.leave) {
             if (!installed) {

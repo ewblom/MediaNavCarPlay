@@ -9,6 +9,7 @@
 #define CONNS  3
 #define WINDOW 131072u // what the iPhone may send before we acknowledge it
 #define CHUNK  8192u
+#define WEAK   8u
 #define TH_SYN 2
 #define TH_RST 4
 #define TH_PSH 8
@@ -19,6 +20,8 @@ typedef struct {
     u16 sport, dport;
     u32 tx_seq, tx_ack, rx_ack, rx_win, head, n;
     u8 *in;
+    // places in the stream, counted from its start
+    u32 taken, weak[WEAK], weak_n;
 } Conn;
 
 static Conn connections[CONNS];
@@ -29,6 +32,11 @@ static struct {
     u16 tx_seq, rx_seq, sport;
     u8 version, dead, odd;
 } mux;
+
+// The USB driver of the unit sometimes damages one byte, always the same one: the first after the last whole word of a
+// transfer. So a transfer of whole words is safe. This points to that byte of the last transfer, NULL if it has none.
+// shortcut: forgotten when a packet needs a second transfer, matters only for packets above 16 KB
+static const u8 *weak_byte;
 
 static u32 be32(const u8 *p) {
     return (u32)p[0] << 24 | (u32)p[1] << 16 | (u32)p[2] << 8 | p[3];
@@ -172,6 +180,9 @@ static void tcp_input(const u8 *h, u32 all) {
             mux_die("iPhone ignores the window");
             return;
         }
+        if (weak_byte >= h + off && weak_byte < h + all) {
+            c->weak[c->weak_n++ % WEAK] = c->taken + c->n + (u32)(weak_byte - h - off);
+        }
         for (h += off, tail = (c->head + c->n) % WINDOW, i = 0; i < n; i += k, tail = 0) {
             k = n - i;
             if (k > WINDOW - tail) {
@@ -242,6 +253,7 @@ static int mux_pump(u32 wait) {
         mux_die("receiving failed");
         return -1;
     }
+    weak_byte = got & 3 ? packet + mux.n + (got & ~3u) : NULL;
     mux.n += got;
     while (!mux.dead && mux.n - at >= 8) {
         if (mux.version) {
@@ -427,6 +439,7 @@ static int conn_read(Conn *c, u8 *p, u32 n, u32 wait) {
     }
     c->head = (c->head + n) % WINDOW;
     c->n -= n;
+    c->taken += n;
     // there is room again
     if (was > WINDOW / 2 && c->n <= WINDOW / 2 && !c->closed) {
         tcp_send(c, TH_ACK, NULL, 0);

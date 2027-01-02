@@ -15,7 +15,10 @@
 #define CPL_READ       CPL_CODE(1) // in: CplIo, out: at least CPL_BUF bytes. Returns one USB transfer
 #define CPL_WRITE      CPL_CODE(2) // in: CplIo, out buffer: the bytes to send (0 to CPL_BUF)
 // out: CplNotes. How the network was set up, and what the iPhone reported about it
-#define CPL_NOTES    CPL_CODE(3)
+#define CPL_NOTES CPL_CODE(3)
+// Lets the iPhone go and takes it again, as if it had been plugged in once more: a new session number, a new set-up.
+// Fails with 1167 without an iPhone
+#define CPL_AGAIN    CPL_CODE(4)
 #define CPL_BUF      16384u
 #define CPL_WAIT_MAX 10000u // longest wait of one read, in ms
 

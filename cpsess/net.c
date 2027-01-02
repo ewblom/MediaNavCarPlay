@@ -103,9 +103,11 @@ static u32 ntb_build(u8 *b, const u8 *frame, u32 n, u32 seq) {
     return all;
 }
 
+static u32 block_number; // goes on when a session starts again over the same USB link
+
 static DWORD net_tx(void *x) {
     static u8 b[FRAME + 2048], f[FRAME];
-    u32 n, len, seq = 0;
+    u32 n, len;
     DWORD got;
     while (!net.stop) {
         EnterCriticalSection(&net.cs);
@@ -120,9 +122,9 @@ static DWORD net_tx(void *x) {
             WaitForSingleObject(net.ev, 200);
             continue;
         }
-        len = ntb_build(b, f, len, seq);
+        len = ntb_build(b, f, len, block_number);
         if (io(CPL_WRITE, CPL_NCM_A, 0, b, len, &got) && got == len) {
-            ++seq;
+            ++block_number;
             net.last_tx = GetTickCount();
             if (!net.tx_ok) {
                 net.first_tx = net.last_tx;

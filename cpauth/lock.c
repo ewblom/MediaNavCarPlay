@@ -128,16 +128,92 @@ static int crypto_start(void) {
     return 1;
 }
 
-static int bio_send(void *c, const unsigned char *b, size_t n) {
-    return conn_write(c, b, n) ? (int)n : MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+// what one stream_write makes, to send it in one piece
+static struct {
+    u32 on, n;
+    u8 b[sizeof request_text + 512];
+} held;
+
+static int whole_words; // 1: encrypted transfers get a length without a weak byte, see mux.c
+static u32 repaired;
+
+static int bio_send(void *s, const unsigned char *b, size_t n) {
+    if (held.on) {
+        if (n > sizeof held.b - held.n) {
+            return MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+        }
+        memcpy(held.b + held.n, b, n);
+        held.n += n;
+        return (int)n;
+    }
+    return conn_write(((Stream *)s)->c, b, n) ? (int)n : MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+}
+
+// One wrong byte makes an encrypted message worthless. The place of the weak byte is known, and only its right value
+// passes the check of the message. end: what has come so far of the message that starts at in_hdr
+static void message_repair(Stream *s, const u8 *end) {
+    static u8 trial[MBEDTLS_SSL_IN_CONTENT_LEN + 256];
+    mbedtls_ssl_context *ssl = &s->ssl;
+    u8 *h = ssl->MBEDTLS_PRIVATE(in_hdr);
+    u32 all = (u32)(end - h), n = all - 5, i, v, at;
+    mbedtls_record m;
+    if (!ssl->MBEDTLS_PRIVATE(transform_in) || all < 5 || be16(h + 3) != n || n > sizeof trial) {
+        return;
+    }
+    for (i = 0; i < WEAK && i < s->c->weak_n; ++i) {
+        at = s->c->weak[i] - (s->c->taken - all) - 5;
+        for (v = 0; at < n && v < 256; ++v) {
+            memset(&m, 0, sizeof m);
+            memcpy(m.ctr, ssl->MBEDTLS_PRIVATE(in_ctr), sizeof m.ctr);
+            m.type = h[0];
+            m.ver[0] = h[1];
+            m.ver[1] = h[2];
+            m.buf = trial;
+            m.buf_len = m.data_len = n;
+            memcpy(trial, h + 5, n);
+            trial[at] ^= (u8)v;
+            if (!mbedtls_ssl_decrypt_buf(ssl, ssl->MBEDTLS_PRIVATE(transform_in), &m)) {
+                h[5 + at] ^= (u8)v;
+                repaired += v != 0;
+                return;
+            }
+        }
+    }
 }
 
 static u32 bio_wait = 100; // cplive.c sets 0 while the network runs beside it
 
-static int bio_recv(void *c, unsigned char *b, size_t n) {
-    int r = conn_read(c, b, n, bio_wait);
+static int bio_recv(void *s, unsigned char *b, size_t n) {
+    int r = conn_read(((Stream *)s)->c, b, n, bio_wait);
+    if (r > 0) {
+        message_repair(s, b + r);
+    }
     return r > 0 ? r : r == 0 ? MBEDTLS_ERR_SSL_WANT_READ : MBEDTLS_ERR_SSL_CONN_EOF;
 }
+
+// This error stands for a damaged message, but also for one that is too short to be encrypted. Kind and length tell
+// which.
+static void bad_message(const Stream *s, int e) {
+    const u8 *h = s->ssl.MBEDTLS_PRIVATE(in_hdr);
+    u32 n = be16(h + 3);
+    if (e != MBEDTLS_ERR_SSL_INVALID_MAC) {
+        return;
+    }
+    rpt_s("the message: kind ");
+    rpt_u(h[0]);
+    rpt_s(", length ");
+    rpt_u(n);
+    if (n == 2) {
+        rpt_s(", not encrypted, TLS alert ");
+        rpt_u(h[6]);
+    }
+    rpt_nl();
+}
+
+#define ANSWER_MS 10000u // in the car an answer takes less than a second
+#ifndef TRUST_LATE
+#define TRUST_LATE(t0) (GetTickCount() - (t0) > TRUST_MS)
+#endif
 
 static int tls_start(Stream *s) {
     int e;
@@ -150,7 +226,7 @@ static int tls_start(Stream *s) {
         err("TLS setup", e);
         return 0;
     }
-    mbedtls_ssl_set_bio(&s->ssl, s->c, bio_send, bio_recv, NULL);
+    mbedtls_ssl_set_bio(&s->ssl, s, bio_send, bio_recv, NULL);
     while ((e = mbedtls_ssl_handshake(&s->ssl))) {
         if (e != MBEDTLS_ERR_SSL_WANT_READ && e != MBEDTLS_ERR_SSL_WANT_WRITE) {
             if (e == MBEDTLS_ERR_SSL_FATAL_ALERT_MESSAGE) {
@@ -161,9 +237,10 @@ static int tls_start(Stream *s) {
                 rpt_nl();
             }
             err("TLS failed", e);
+            bad_message(s, e);
             return 0;
         }
-        if (GetTickCount() - t0 > 30000) {
+        if (GetTickCount() - t0 > ANSWER_MS) {
             rpt_s("TLS failed: no answer");
             rpt_nl();
             return 0;
@@ -175,6 +252,7 @@ static int tls_start(Stream *s) {
     if (e <= 0 || (u32)e != phone_key_length || memcmp(der + sizeof der - e, phone_key, phone_key_length)) {
         rpt_s("TLS refused: this is not the iPhone we paired with");
         rpt_nl();
+        phone_key_length = 0; // another iPhone that knows us: the next try pairs with it, and its owner is asked
         return 0;
     }
     rpt_s("encrypted: ");
@@ -193,16 +271,27 @@ static int stream_write(Stream *s, const u8 *p, u32 n) {
     if (!s->tls) {
         return conn_write(s->c, p, n);
     }
+    held.on = whole_words && n <= sizeof request_text;
+    held.n = 0;
     while (n) {
         r = mbedtls_ssl_write(&s->ssl, p, n);
         if (r <= 0) {
+            held.on = 0;
             err("TLS write", r);
             return 0;
         }
         p += r;
         n -= (u32)r;
     }
-    return 1;
+    if (!held.on) {
+        return 1;
+    }
+    // an empty message is 29 bytes long, so each one moves the end by one byte
+    for (r = 0; r < 3 && held.n & 3; ++r) {
+        mbedtls_ssl_write(&s->ssl, p, 0);
+    }
+    held.on = 0;
+    return conn_write(s->c, held.b, held.n);
 }
 
 static int stream_read(Stream *s, u8 *p, u32 n, u32 wait) {
@@ -219,6 +308,7 @@ static int stream_read(Stream *s, u8 *p, u32 n, u32 wait) {
         if (r != MBEDTLS_ERR_SSL_WANT_READ && r != MBEDTLS_ERR_SSL_WANT_WRITE) {
             if (r && r != MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY && r != MBEDTLS_ERR_SSL_CONN_EOF) {
                 err("TLS read", r);
+                bad_message(s, r);
             }
             return -1;
         }
@@ -292,6 +382,9 @@ static int answer(Stream *s) {
     int r;
     u8 *p = (u8 *)answer_text;
     a_s("</dict></plist>\n");
+    while (!request_bad && request_length & 3) {
+        a_s("\n"); // whole words, see mux.c
+    }
     if (request_bad) {
         rpt_s("own request too large");
         rpt_nl();
@@ -302,7 +395,7 @@ static int answer(Stream *s) {
         return 0;
     }
     while (n < all) {
-        if (GetTickCount() - t0 > 20000) {
+        if (GetTickCount() - t0 > ANSWER_MS) {
             rpt_s("no answer from the iPhone");
             rpt_nl();
             return 0;
@@ -486,7 +579,7 @@ static const char *pair(Stream *s) {
             clean((const u8 *)v, n);
             rpt_nl();
         }
-        if (GetTickCount() - t0 > TRUST_MS) {
+        if (TRUST_LATE(t0)) {
             rpt_s("no answer on the iPhone in time");
             rpt_nl();
             return "no tap";
