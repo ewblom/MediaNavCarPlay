@@ -47,10 +47,14 @@ static struct {
     u32 ids[BLOCKS]; // which blocks are in the copy. The decoder counts from 1, so at first none
     volatile u32 on, busy, stop;
     u32 back, error, swapped, wrong[2], checked, got[4], expected[4], t_test, n, took, most, waited;
-    u32 w, h;                // the size of the picture in the copy
-    u32 test;                // the next one is a test picture: always into the first half, and it is not shown
-    u32 soft;                // the filter
-    volatile u32 big;        // enlarging works
+    u32 w, h;         // the size of the picture in the copy
+    u32 test;         // the next one is a test picture: always into the first half, and it is not shown
+    u32 soft;         // the filter
+    volatile u32 big; // enlarging works
+    u32 direct_n, direct_t, copied_n,
+        copied_t; // pictures read where they are, copied ones, and what the processor spent on them
+    u32 direct, y_at,
+        uv_at; // not 0: the setting with which the chip reads the picture where the video chip drew it, and the place
     u32 off[2], off_edge[2]; // what was wrong while enlarging, with the sharp and the soft filter
 } convert;
 
@@ -85,7 +89,15 @@ static u32 weights(u32 k, int sharp) {
 // So the brightness is copied as 5/8 of itself + 48, which leaves room for the worst picture, and the matrix for the
 // colours stretches it again. There the chip does stop at black and white.
 static int sharp(void) {
-    return convert.w < WIDTH && !convert.soft;
+    return convert.w < WIDTH && !convert.soft && !convert.direct;
+}
+
+// Two pixels, but less of the farther one than halfway between them: nearly as sharp as the curve, and never beyond
+// black or white
+static u32 weights_steep(u32 k) {
+    i32 s = ((i32)k - 16) * 3 + 32; // 1.5 times as steep, 64 = 1
+    s = s < 0 ? 0 : s > 64 ? 64 : s;
+    return s == 0 ? 1u << 16 | 63u << 8 : s == 64 ? 63u << 16 | 1u << 8 : (u32)s << 16 | (u32)(64 - s) << 8;
 }
 
 // four pixels at once. One more than 48: about what is lost by rounding down
@@ -108,7 +120,7 @@ static void convert_run(u32 out) {
     // field is large enough
     for (i = 0; i < 6; ++i) {
         for (k = 0; k < 32; ++k) {
-            q.filter[i][k] = weights(k, i < 2 && sharp());
+            q.filter[i][k] = i < 2 && convert.direct ? weights_steep(k) : weights(k, i < 2 && sharp());
         }
     }
     // 1024 = 1, bit 12 = less than nothing
@@ -127,6 +139,13 @@ static void convert_run(u32 out) {
     q.v = (u32)convert.v + away;
     q.line_y = LINE;
     q.line_u = q.line_v = LINE_COLOUR;
+    if (convert.direct) {
+        q.format = convert.direct;
+        q.y = convert.y_at;
+        q.u = convert.uv_at;
+        q.v = convert.uv_at + 1;
+        q.line_y = q.line_u = q.line_v = 1024;
+    }
     q.out_format = CONVERT_565;
     q.out_height = HEIGHT;
     q.out = out;
@@ -381,6 +400,19 @@ static __attribute__((always_inline)) inline void turned(u8 *to, u32 to_line, co
     }
 }
 
+// Blue and red come in turn. w: words of each colour
+static __attribute__((always_inline)) inline void turned_apart(u8 *u, u8 *v, const u8 *from, u32 from_line, u32 w) {
+    u32 i, h, a, b;
+    for (h = 8; h; --h, u += LINE_COLOUR, v += LINE_COLOUR, from += from_line) {
+        for (i = 0; i < w; ++i) {
+            a = ((const Word *)from)[2 * i];
+            b = ((const Word *)from)[2 * i + 1];
+            ((Word *)u)[i] = a << 24 | (a & 0xFF0000) | (b << 8 & 0xFF00) | (b >> 16 & 255);
+            ((Word *)v)[i] = (a << 16 & 0xFF000000) | (a >> 8 & 0xFF0000) | (b & 0xFF00) | b >> 24;
+        }
+    }
+}
+
 // n: how many blocks next to each other. A constant at each call, so that every loop has a fixed length
 static __attribute__((always_inline)) inline void blocks_turned(const Picture *p, u32 x, u32 y, u32 n, int squeeze) {
     u32 stride = (u32)p->stride, cstride = (u32)p->cstride, k = y * 16 * LINE + x * 16;
@@ -391,9 +423,15 @@ static __attribute__((always_inline)) inline void blocks_turned(const Picture *p
         turned(convert.y + k, LINE, from, stride, 4 * n, 16, 0);
     }
     k = y * 8 * LINE_COLOUR + x * 8;
+    if (p->uv) {
+        turned_apart(convert.u + k, convert.v + k, p->uv + y * 8 * stride + x * 16, stride, 2 * n);
+        return;
+    }
     turned(convert.u + k, LINE_COLOUR, p->u + y * 8 * cstride + x * 8, cstride, 2 * n, 8, 0);
     turned(convert.v + k, LINE_COLOUR, p->v + y * 8 * cstride + x * 8, cstride, 2 * n, 8, 0);
 }
+
+static u32 share_physical(const u8 *at);
 
 static void convert_picture(const Picture *p) {
     u32 t = ticks(), x, y, top = HEIGHT / 16, end = 0, k, wide = (u32)p->w / 16;
@@ -412,6 +450,21 @@ static void convert_picture(const Picture *p) {
         convert.w = (u32)p->w;
         convert.h = (u32)p->h;
         memset(convert.ids, 0, sizeof convert.ids);
+    }
+    if (convert.direct) {
+        // what the processor added to the picture has to be in the memory. Nothing is copied
+        k = 1024 * (u32)p->h;
+        CacheRangeFlush((u8 *)((u32)p->y & ~1023u), k, WRITE_BACK);
+        CacheRangeFlush((u8 *)((u32)p->uv & ~1023u), k / 2, WRITE_BACK);
+        convert.y_at = share_physical(p->y);
+        convert.uv_at = share_physical(p->uv);
+        t = us(ticks() - t);
+        draw.convert += t;
+        ++convert.direct_n;
+        convert.direct_t += t;
+        convert.busy = 1;
+        SetEvent(convert.work);
+        return;
     }
     squeeze = sharp();
     for (y = 0; y < convert.h / 16; ++y) {
@@ -441,7 +494,10 @@ static void convert_picture(const Picture *p) {
         CacheRangeFlush(convert.u + top * 8 * LINE_COLOUR, k * 8 * LINE_COLOUR, WRITE_BACK);
         CacheRangeFlush(convert.v + top * 8 * LINE_COLOUR, k * 8 * LINE_COLOUR, WRITE_BACK);
     }
-    draw.convert += us(ticks() - t);
+    t = us(ticks() - t);
+    draw.convert += t;
+    ++convert.copied_n;
+    convert.copied_t += t;
     convert.busy = 1;
     SetEvent(convert.work);
 }

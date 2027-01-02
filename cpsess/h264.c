@@ -57,7 +57,19 @@ typedef struct {
     u32 long_term; // its number among the ones that are kept for long
     u32 age;
     u8 kept, for_long; // may be predicted from
+    u8 chip_good, planar_good, bordered;
+    u8 *chip;
+    Picture q; // the same one in the layout of the chip
 } Frame;
+
+typedef struct {
+    u32 *to, bits, used;
+} Writer;
+
+#define CHIP_VALUES_MOST 1200u // bytes that a block can take
+#define TEXT_BYTES       (CHIP_VALUES_ROOM + CHIP_VECTORS_ROOM + 4096)
+#define CHECKED_FIRST    10u // so many pictures of the chip are compared at first, then one of so many
+#define CHECKED_EACH     1000u
 
 // The bits of the headers
 typedef struct {
@@ -175,6 +187,14 @@ struct Decoder {
 
     u32 state_memory[130 * STATE_WORDS]; // see states_set
     u32 scale_4[52][16], scale_8[52][64];
+    u32 chip, chip_bad, chip_begun, chip_kept, chip_pictures, chip_not, outside, fake_wrong, set, count;
+    u32 pending_set, pending_count, blocks_checked, blocks_wrong, first_wrong, stopped, stopped_wrong, stopped_first;
+    Frame *pending;
+    const ChipWork *work;
+    ChipWork test_work;
+    Writer val, vec;
+    Block batch_2[BATCH];
+    u32 values_2[(BATCH / FULL + 1) * 384];
     u8 light_area[17 * TILE], colour_area[9 * TILE]; // the tiles, with a border above and to the left
 };
 
@@ -260,6 +280,13 @@ static u32 frame_bytes(u32 w, u32 h) {
     return up_to(w * 16, 32) * h * 16 + 2 * up_to(w * 8, 32) * h * 8 + up_to(w * h * 4, 32);
 }
 
+static void planar_make(const Decoder *d, const Frame *f);
+static void planar_need(Decoder *d, Frame *f);
+
+static u32 chip_frame(u32 h) {
+    return 1024 * (h * 24 + 144);
+}
+
 u32 h264_need(int w, int h) {
     u32 x = (u32)(w + 15) / 16, y = (u32)(h + 15) / 16;
     return up_to(sizeof(Decoder), 32) + up_to((x + 1) * sizeof(Side), 32) + up_to(ROWS * x * sizeof(Edges), 32) +
@@ -267,8 +294,17 @@ u32 h264_need(int w, int h) {
 }
 
 const Picture *h264_picture(const Decoder *d) {
+    return !d->shown ? NULL : d->shown->planar_good ? &d->shown->p : &d->shown->q;
+}
+
+const Picture *h264_planar(Decoder *d) {
+    if (d->shown) {
+        planar_need(d, d->shown);
+    }
     return d->shown ? &d->shown->p : NULL;
 }
+
+static void chip_places(Decoder *d);
 
 static void size_set(Decoder *d, u32 w, u32 h) {
     u8 *at = d->planes;
@@ -276,6 +312,7 @@ static void size_set(Decoder *d, u32 w, u32 h) {
     if (d->w == w && d->h == h) {
         return;
     }
+    h264_finish(d);
     d->w = w;
     d->h = h;
     d->now = d->shown = NULL;
@@ -293,6 +330,8 @@ static void size_set(Decoder *d, u32 w, u32 h) {
         memset(p->ids, 0, w * h * 4);
         at += frame_bytes(w, h);
     }
+    d->pending = NULL;
+    chip_places(d);
 }
 
 // ---- settings of the stream (7.3.2.1)
@@ -1531,7 +1570,13 @@ APART void copy_8(u8 *to, int to_line, const u8 *from, int from_line) {
 }
 
 // The tiles into the picture
+APART void chip_store(Decoder *d, const Block *b);
+
 APART void tile_store(Decoder *d, const Block *b) {
+    if (d->chip) {
+        chip_store(d, b);
+        return;
+    }
     Target t;
     target_set(&t, d, b);
     copy_16(t.light, t.line, light_tile(d), TILE);
@@ -1575,7 +1620,13 @@ APART void blocks_same(Decoder *d, const Picture *from, u32 x, u32 y, u32 n) {
 }
 
 // The pixels around the block, from the picture into the border of the tiles
+APART void chip_border_load(Decoder *d, const Block *b);
+
 static void border_load(Decoder *d, const Block *b) {
+    if (d->chip) {
+        chip_border_load(d, b);
+        return;
+    }
     const Picture *p = &d->now->p;
     u32 x = b->x, y = b->y, k;
     int i, n, stride;
@@ -2718,6 +2769,8 @@ APART void inter_make(Decoder *d, Block *b) {
 }
 
 // 0: go on, below 0: the stream is damaged
+APART void chip_values_read(Decoder *d);
+
 static int block_read(Decoder *d) {
     Block *b = d->b;
     const Side *left = &d->left, *up = d->above + b->x;
@@ -2764,6 +2817,10 @@ static int block_read(Decoder *d) {
     }
     if (b->cbp || b->kind == INTRA_16) {
         qp_read(d);
+        if (d->chip && b->kind == INTER) {
+            chip_values_read(d);
+            return 0;
+        }
         memset(b->last, 0, sizeof b->last);
         if (b->kind == INTRA_16) {
             memset(b->first, 0, 16 * sizeof b->first[0]);
@@ -2983,7 +3040,7 @@ static Frame *frame_free(Decoder *d) {
     u32 i;
     for (i = 0; i < FRAMES; ++i) {
         Frame *f = d->frames + i;
-        if (!f->kept && f != d->shown && (!best || f->age > best->age)) {
+        if (!f->kept && f != d->shown && f != d->pending && (!best || f->age > best->age)) {
             best = f;
         }
     }
@@ -3014,6 +3071,8 @@ static void strengths_set(Decoder *d, int smooth_a, int smooth_b) {
     }
 }
 
+#include "video_chip.c"
+
 static int slice_blocks(Decoder *d) {
     u32 x, y, i, n, end, load, smoothed;
     for (x = 0; x <= d->w; ++x) {
@@ -3031,20 +3090,44 @@ static int slice_blocks(Decoder *d) {
         if (!x) {
             d->left = d->corner = d->above[d->w];
         }
-        d->r.to = n ? d->r.to : d->values;
-        d->b = d->batch + n;
+        d->r.to = n ? d->r.to : d->chip ? kept_values(d) : d->values;
+        d->b = (d->chip && d->set ? d->batch_2 : d->batch) + n;
         d->b->x = x;
         d->b->y = y;
         if (block_read(d) || d->r.at > d->r.end + 4) {
             // damaged: this one is not drawn
+            if (d->chip) {
+                return 0;
+            }
             batch_make(d, n);
             return (int)(y * d->w + x);
         }
-        if (d->smooth) {
+        if (d->chip) {
+            chip_block_put(d);
+        } else if (d->smooth) {
             edges_set(d);
         }
         sides_set(d);
         end = ends(d);
+        if (d->chip) {
+            // only what the processor finishes later is kept
+            if (is_intra(d->b->kind) || (d->b->big && d->b->cbp & 15)) {
+                ++n;
+            } else {
+                d->r.to = (u32 *)d->b->values;
+            }
+            if (++x == d->w) {
+                x = 0;
+                ++y;
+                if (d->chip_bad || (y < d->h && chip_full(d))) {
+                    return 0;
+                }
+            }
+            if (end) {
+                break;
+            }
+            continue;
+        }
         ++n;
         load += d->b->kind == SKIPPED ? 1 : FULL;
         if (++x == d->w) {
@@ -3066,8 +3149,11 @@ static int slice_blocks(Decoder *d) {
         }
     }
     d->complete = end && y == d->h;
+    d->chip_kept = n;
     return (int)(y * d->w + x);
 }
+
+static int chip_picture(Decoder *d);
 
 static int slice(Decoder *d, Bits *b, u32 important, int idr) {
     Order orders[32];
@@ -3169,6 +3255,10 @@ static int slice(Decoder *d, Bits *b, u32 important, int idr) {
         return -1;
     }
     d->now = frame_free(d);
+    if (!d->now && d->pending) {
+        h264_finish(d);
+        d->now = frame_free(d);
+    }
     if (!d->now) {
         return -1;
     }
@@ -3178,7 +3268,33 @@ static int slice(Decoder *d, Bits *b, u32 important, int idr) {
     strengths_set(d, smooth_a, smooth_b);
     reader_start(&d->r, b->at, b->end);
     d->complete = 0;
-    n = (u32)slice_blocks(d);
+    i = d->qp;
+    if (!d->intra_only && d->work && chip_picture(d)) {
+        n = d->w * d->h;
+    } else {
+        // from the start, without the chip
+        h264_finish(d);
+        from = d->shown;
+        d->qp = i;
+        d->last_delta = d->complete = 0;
+        contexts_start(d, start);
+        reader_start(&d->r, b->at, b->end);
+        for (i = 0; !d->intra_only && i < d->ref_count; ++i) {
+            if (d->refs[i]) {
+                planar_need(d, d->refs[i]);
+            }
+        }
+        // the attempt with the chip has already numbered the blocks, and the pixels of the chip are not here
+        if (!d->intra_only || !d->now->planar_good) {
+            memset(d->now->p.ids, 0, d->w * d->h * 4);
+        }
+        n = (u32)slice_blocks(d);
+        d->now->chip_good = d->now->bordered = 0;
+        d->now->planar_good = 1;
+        if (from && !d->complete) {
+            planar_need(d, from);
+        }
+    }
     if (!d->complete) {
         // damaged: the rest stays as it was
         for (i = n; from && i < d->w * d->h; ++i) {
@@ -3190,8 +3306,13 @@ static int slice(Decoder *d, Bits *b, u32 important, int idr) {
         d->last_number = d->now->number;
     }
     d->now->age = ++d->age;
+    if (d->pending && d->pending == d->now) {
+        d->now = NULL;
+        return 2;
+    }
     if (d->complete) {
         d->shown = d->now;
+        ++d->count;
     }
     d->now = NULL;
     return d->complete ? 1 : -1;
@@ -3215,4 +3336,147 @@ int h264_nal(Decoder *d, const u8 *nal, int n) {
         return read_pps(d, &b);
     }
     return 0;
+}
+
+// A picture with the chip. 0: it is to be read again, without the chip
+static int chip_picture(Decoder *d) {
+    u32 i, n, set, *map;
+    if (d->colour_shift[0] || d->colour_shift[1]) {
+        ++d->chip_not; // there is no known way to tell the chip about it
+        return 0;
+    }
+    for (i = 0; i < d->ref_count; ++i) {
+        if (d->refs[i]) {
+            chip_need(d, d->refs[i]);
+        }
+    }
+    d->set ^= 1;
+    d->chip = 1;
+    chip_start(d);
+    n = (u32)slice_blocks(d);
+    d->chip = 0;
+    if (n != d->w * d->h || !d->complete || d->chip_bad) {
+        d->set ^= 1;
+        ++d->chip_not;
+        return 0;
+    }
+    d->val.to[0] = d->val.bits;
+    d->val.to[1] = d->vec.to[1] = 0;
+    d->vec.to[0] = d->vec.bits;
+    // the chip has to be done with the picture before this one, because this one is made from it
+    set = d->set;
+    h264_finish(d);
+    if (!d->work) {
+        return 0;
+    }
+    for (i = 0; i < d->ref_count; ++i) {
+        if (d->outside >> i & 1 && !d->refs[i]->bordered) {
+            chip_border(d, d->refs[i]);
+        }
+    }
+    map = vectors_of(d, set) + CHIP_VECTORS_ROOM / 4;
+    map[0] = d->work->physical + (u32)((u8 *)vectors_of(d, set) - d->work->at);
+    map[1] = d->work->physical + (u32)((u8 *)values_of(d, set) - d->work->at);
+    // An empty part of 32 bytes after the end would never be read, and then the chip does not say that it is done
+    map[2] = chip_words(&d->vec, vectors_of(d, set)) << 16 | (d->w * d->h - 1);
+    map[3] = chip_words(&d->val, values_of(d, set)) << 8;
+    d->pending = d->now;
+    d->pending_set = set;
+    d->pending_count = d->chip_kept;
+    d->now->chip_good = 1;
+    d->now->planar_good = d->now->bordered = 0;
+    ++d->chip_pictures;
+    d->work->draw(d->w, d->h, (u32)((u8 *)map - d->work->at), (u32)(d->now->chip - d->work->at));
+    return 1;
+}
+
+int h264_finish(Decoder *d) {
+    Frame *now = d->now;
+    int answer;
+    if (!d->pending) {
+        return 0;
+    }
+    answer = d->work->wait();
+    d->now = d->pending;
+    if (answer < 0) {
+        // the chip stopped in this picture: how far did it come? Afterwards the picture is whole
+        u32 wrong = d->blocks_wrong, first = d->first_wrong;
+        d->blocks_wrong = 0;
+        chip_fake(d, 1);
+        ++d->stopped;
+        d->stopped_wrong += d->blocks_wrong;
+        d->stopped_first = d->blocks_wrong ? d->first_wrong : d->w * d->h;
+        d->blocks_wrong = wrong;
+        d->first_wrong = first;
+    } else if (!answer || d->chip_pictures <= CHECKED_FIRST || d->chip_pictures % CHECKED_EACH == 0) {
+        d->blocks_checked += d->w * d->h;
+        chip_fake(d, answer > 0);
+    }
+    d->chip = 1;
+    chip_after(d, d->pending_count);
+    d->chip = 0;
+    d->shown = d->pending;
+    ++d->count;
+    d->pending = NULL;
+    d->now = now;
+    if (!answer || d->blocks_wrong) {
+        d->work = NULL;
+    }
+    return 1;
+}
+
+int h264_waiting(const Decoder *d) {
+    return d->pending != NULL;
+}
+
+u32 h264_count(const Decoder *d) {
+    return d->count;
+}
+
+const Picture *h264_laid(Decoder *d) {
+    Frame *f = d->shown;
+    if (!f || !f->chip) {
+        return NULL;
+    }
+    chip_need(d, f);
+    return &f->q;
+}
+
+u32 h264_chip_need(int w, int h) {
+    (void)w;
+    return FRAMES * chip_frame((u32)(h + 15) / 16) + 2 * TEXT_BYTES;
+}
+
+void h264_chip(Decoder *d, const ChipWork *work) {
+    h264_finish(d);
+    d->work = work;
+    chip_places(d);
+}
+
+void h264_chip_report(const Decoder *d, u32 *to) {
+    to[0] = d->chip_pictures;
+    to[1] = d->chip_not;
+    to[2] = d->blocks_checked;
+    to[3] = d->blocks_wrong;
+    to[4] = d->first_wrong;
+    to[5] = d->stopped;
+    to[6] = d->stopped_wrong;
+    to[7] = d->stopped_first;
+}
+
+// Where the pictures of the chip are
+static void chip_places(Decoder *d) {
+    u32 i;
+    if (d->work && d->w && (d->w > 50 || h264_chip_need((int)d->w * 16, (int)d->h * 16) > d->work->size)) {
+        d->work = NULL;
+    }
+    for (i = 0; i < FRAMES && d->work && d->w; ++i) {
+        Frame *f = &d->frames[i];
+        f->chip = d->work->at + i * chip_frame(d->h);
+        f->q = f->p;
+        f->q.y = chip_light(d, f, 0, 0);
+        f->q.uv = chip_colour(d, f, 0, 0);
+        f->q.stride = (int)LINE;
+        f->q.u = f->q.v = NULL;
+    }
 }

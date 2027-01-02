@@ -245,6 +245,7 @@ static void wide(const WCHAR *s, u32 most) {
 }
 
 #include "layer.c"
+#include "share.c"
 #include "busy.c"
 #include "pages.c"
 
@@ -301,11 +302,15 @@ static void blit(int full) {
             return;
         }
         was_layer = 1;
-        convert_picture(p);
+        if (convert.direct && !h264_laid(decoder)) {
+            direct_end();
+        }
+        convert_picture(convert.direct ? h264_laid(decoder) : p);
         ++draw.layered;
         draw.draw += us(ticks() - t0);
         return;
     }
+    p = h264_planar(decoder);   // the processor makes the colours
     full |= layer != was_layer; // the other one holds an older picture
     was_layer = layer;
     for (y = 0; y < h; ++y) {
@@ -409,6 +414,7 @@ static void screen_speed(void) {
 }
 
 static void nal(const u8 *p, u32 n, int *done) {
+    u32 before = h264_count(decoder);
     int r = n ? h264_nal(decoder, p, (int)n) : 0;
     if (r < 0) {
         ++draw.errors;
@@ -418,13 +424,76 @@ static void nal(const u8 *p, u32 n, int *done) {
         }
         live.want_key = 1;
     }
-    if (r == 1) {
-        *done = 1;
+    // the one before this may have become ready while this one was read
+    if (h264_count(decoder) != before) {
+        *done = r == 2 ? 2 : 1;
+    }
+}
+
+// The picture that the chip works on: when it came, and its time on the iPhone. spent: on it so far
+static struct {
+    u32 came, phone, spent;
+} on_its_way;
+
+// A picture is there: onto the screen with it. t: how long it took
+static void ready(u32 came, u32 phone, u32 t) {
+    u32 k, i, now, late;
+    t += on_its_way.spent;
+    on_its_way.spent = 0;
+    pages_look(h264_picture(decoder));
+    draw.decode += t;
+    if (t > draw.decode_most) {
+        draw.decode_most = t;
+    }
+    ++draw.took[t / 1000 < 99 ? t / 1000 : 99];
+    ++draw.frames;
+    now = GetTickCount();
+    late = now - phone - (u32)queue.early;
+    if ((i32)late < 0) {
+        late = 0;
+    }
+    k = draw.undrawn;
+    draw.undrawn = 1;
+    if (UNSEEN) {
+        live.paint = 1;
+        return;
+    }
+    // never two in a row: even steps look smoother than jumps
+    if (live.shown && !k && late > LATE_MS && queue.n > HOLD) {
+        ++draw.late;
+        return;
+    }
+    t = ticks();
+    i = live.paint || !live.shown;
+    live.paint = 0;
+    blit((int)i);
+    draw.undrawn = 0;
+    now = GetTickCount();
+    draw.t_show = now;
+    if (age(draw.t_second) >= 1000) {
+        draw.t_second = now;
+        draw.second = 0;
+    }
+    if (++draw.second > draw.most_second) {
+        draw.most_second = draw.second;
+    }
+    if (!live.shown++) {
+        draw.t_first = now;
+    }
+    k = now - came;
+    draw.wait += k;
+    if (k > draw.wait_most) {
+        draw.wait_most = k;
+    }
+    late = now - phone - (u32)queue.early;
+    draw.lag += late;
+    if (late > draw.lag_most) {
+        draw.lag_most = late;
     }
 }
 
 static void decode(const u8 *p, u32 n, u32 kind, u32 came, u32 phone, u32 lost) {
-    u32 at, k, i, a, t, now, late;
+    u32 at, k, i, a, t;
     int done = 0;
     const u8 *q;
     // avcC: the size of the length fields, then the settings of the stream
@@ -496,65 +565,36 @@ static void decode(const u8 *p, u32 n, u32 kind, u32 came, u32 phone, u32 lost) 
         q = p + at;
         nal(q, k, &done);
     }
-    if (!done) {
-        return;
-    }
     t = us(ticks() - t);
-    pages_look(h264_picture(decoder));
-    draw.decode += t;
-    if (t > draw.decode_most) {
-        draw.decode_most = t;
-    }
-    ++draw.took[t / 1000 < 99 ? t / 1000 : 99];
-    ++draw.frames;
-    now = GetTickCount();
-    late = now - phone - (u32)queue.early;
-    if ((i32)late < 0) {
-        late = 0;
-    }
-    k = draw.undrawn;
-    draw.undrawn = 1;
-    if (UNSEEN) {
-        live.paint = 1;
+    if (done == 2) {
+        // that was the picture before this one
+        u32 c = on_its_way.came, o = on_its_way.phone;
+        on_its_way.came = came;
+        on_its_way.phone = phone;
+        ++share.apart;
+        ready(c, o, t);
         return;
     }
-    // never two in a row: even steps look smoother than jumps
-    if (live.shown && !k && late > LATE_MS && queue.n > HOLD) {
-        ++draw.late;
+    if (!done) {
+        on_its_way.came = came;
+        on_its_way.phone = phone;
+        on_its_way.spent += t;
         return;
     }
-    t = ticks();
-    i = live.paint || !live.shown;
-    live.paint = 0;
-    blit((int)i);
-    draw.undrawn = 0;
-    now = GetTickCount();
-    draw.t_show = now;
-    if (age(draw.t_second) >= 1000) {
-        draw.t_second = now;
-        draw.second = 0;
-    }
-    if (++draw.second > draw.most_second) {
-        draw.most_second = draw.second;
-    }
-    if (!live.shown++) {
-        draw.t_first = now;
-    }
-    k = now - came;
-    draw.wait += k;
-    if (k > draw.wait_most) {
-        draw.wait_most = k;
-    }
-    late = now - phone - (u32)queue.early;
-    draw.lag += late;
-    if (late > draw.lag_most) {
-        draw.lag_most = late;
-    }
+    ready(came, phone, t);
 }
 
 static DWORD live_decode(void *x) {
     u32 i;
     while (!live.stop) {
+        share_look();
+        if (!queue.n && h264_waiting(decoder)) {
+            // nothing else to do: wait for the chip
+            i = ticks();
+            h264_finish(decoder);
+            ready(on_its_way.came, on_its_way.phone, us(ticks() - i));
+            continue;
+        }
         // the last picture always gets to the screen
         if (!queue.n) {
             WaitForSingleObject(queue.ev, 100);
@@ -1167,6 +1207,7 @@ static int live_start(void) {
     layer_start(draw.t_all);
     choose();
     decoder = h264_open((void *)(((u32)mem + 31) & ~31u), (int)WIDTH, (int)HEIGHT);
+    share_start();
     InvalidateRect(live.wnd, NULL, FALSE);
     live.dec = CreateThread(NULL, 65536, live_decode, NULL, 0x10000, NULL);
     if (!live.dec) {
@@ -1206,6 +1247,7 @@ static void live_end(void) {
         live.ui = NULL;
     }
     decoder = NULL;
+    share_end();
     layer_end();
 }
 
@@ -1437,6 +1479,7 @@ static void live_report(void) {
     rpt_s(" ms");
     rpt_nl();
     convert_report();
+    share_report();
     busy_report();
     rpt_s("processor time: decoding and drawing ");
     rpt_u(live.dec ? thread_ms(live.dec) : 0);

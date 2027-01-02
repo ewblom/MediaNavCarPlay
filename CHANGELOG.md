@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.1.0 (2027-01-02)
+
+The video chip of the unit now helps with the picture.
+
+- **Hardware decoding.** The chip draws the blocks that come from earlier pictures, while the processor already reads the next one. That takes about a quarter less processor time for each picture, so CarPlay feels smoother and reacts faster to touch.
+- **Less copying.** The part of the chip that enlarges the picture reads it where the other part drew it.
+- **Safe to fall back.** When the chip is late or draws something wrong, the processor takes over and CarPlay goes on.
+- `usbware.py` looks for the places that the driver needs in other software versions, and the guide for `NK.BIN` has the codes for 9.1.x.
+- The README shows which generations of the Media Nav there are.
+
+To update, put the new files on the stick and tap **Install**. Your keys and pairing stay.
+
 ## 1.0.1 (2027-01-02)
 
 CarPlay repairs its own connection. Unplugging and plugging in again should rarely be needed.

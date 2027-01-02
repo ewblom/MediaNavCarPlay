@@ -14,6 +14,8 @@ The CarPlay program. Builds `cplive.exe`.
 | `h264.c`, `h264_tables.h` | The video decoder, written from the standard ITU-T H.264 |
 | `values_mips.S` | The part of the decoder that reads bits, for the processor of the unit |
 | `colour.c` | The colours of the screen, computed by the processor |
+| `video_chip.c` | The part of the decoder that lets the video chip draw blocks from earlier pictures |
+| `share.c` | Runs the video chip next to the processor, checks its work and repairs it |
 | `convert.c` | The chip turns the decoded picture into the colours of the screen |
 | `busy.c` | Which programs use the processor, and the navigation lets CarPlay go first |
 | `make_icon.py`, `icon.h` | The icons |

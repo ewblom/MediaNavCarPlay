@@ -74,22 +74,26 @@ After a refused "Trust" it does not ask again until the next plug-in.
 ```mermaid
 flowchart LR
     N["Network thread<br/>decrypt"] --> Q[Queue]
-    Q --> H["Decoder thread<br/>H.264 to brightness and colour"]
-    H -->|only changed blocks| K["Video chip<br/>to screen colours"]
+    Q --> H["Decoder thread<br/>reads the H.264 data"]
+    H -->|blocks from earlier pictures| M["Video chip, part 1<br/>draws them"]
+    M --> F["Decoder thread<br/>adds the rest"]
+    F --> K["Video chip, part 2<br/>to screen colours and size"]
     K --> V["Display layer<br/>two pictures in turn"]
     V --> S[Screen]
-    H -.->|no chip, or something covers CarPlay| G["Processor makes the colours<br/>and draws in the window"]
+    F -.->|no chip, or something covers CarPlay| G["Processor makes the colours<br/>and draws in the window"]
     G -.-> S
 ```
 
 1. **Receive.** The iPhone sends H.264 video over TCP, encrypted with ChaCha20-Poly1305.
-2. **Decode.** The processor does this in software. It is the most expensive step, about 25 ms for each picture. That is why the unit asks for 640x384 and not for the 800x480 of the screen.
-3. **Colours.** Video stores brightness and colour separately, the screen wants red, green and blue. The unit's video chip converts them, and enlarges the picture to the whole screen, while the processor decodes the next one. Before each session one test picture goes through the chip. If the result is wrong or late, the processor does this step, and the unit asks for 800x480.
+2. **Decode.** The processor and the video chip share this. Most of a picture consists of blocks that moved a little since an earlier one. The chip draws those, while the processor already reads the next picture. Afterwards the processor adds what the chip cannot do, such as new blocks and the finer details. This is the most expensive step: about 19 ms of processor time for each picture, and about 26 ms without the chip. That is why the unit asks for 640x384 and not for the 800x480 of the screen.
+3. **Colours.** Video stores brightness and colour separately, the screen wants red, green and blue. Another part of the video chip converts them, and enlarges the picture to the whole screen, while the processor decodes the next one. Before each session one test picture goes through the chip. If the result is wrong or late, the processor does this step, and the unit asks for 800x480.
 4. **Show.** The result lies in a layer of the display chip, so nothing is copied to the screen. There are two pictures: one is shown while the other is filled.
 
 **Keeping the delay short.** A picture that waits is a picture that comes late. So the unit accepts new video only while fewer than two pictures wait. The iPhone notices that and leaves pictures out by itself. That is also why 20 pictures a second feels better than 30: the processor can keep up.
 
 **What covers CarPlay.** A display layer lies over every window. When the volume or another window of the car appears, the layer goes off and the picture is drawn in a normal window, below it. The reversing camera always comes first: nothing is drawn while it is on.
+
+**When the chip fails.** The processor can do everything itself. Some pictures of the chip are checked. When it is late or draws something wrong, the processor makes that picture, and after repeated problems it goes on without the chip. Once a reversing camera was seen, the chip is left alone.
 
 ## Sound
 
@@ -116,7 +120,8 @@ flowchart LR
 | Sound | Fills the speakers, reads the microphone. Goes first |
 | Network | USB, decryption, messages, touches |
 | Decoder | Decodes and draws |
-| Colours | Waits for the video chip |
+| Chip | Waits while the video chip draws blocks |
+| Colours | Waits while the video chip makes the colours |
 | Window | Touch screen, camera, switching to the menu of the car |
 | Buttons | Steering wheel |
 

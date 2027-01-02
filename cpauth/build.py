@@ -24,7 +24,7 @@ DECODER = ["-O3", "-funroll-loops", "-fno-vectorize", "-fno-slp-vectorize", "-fn
 SLOTS = [x for o in ("-disable-mips-df-forward-search=0", "-disable-mips-df-succbb-search=0", "-mips-tail-calls=1", "-post-RA-scheduler", "-enable-misched")
          for x in ("-mllvm", o)]
 # Its functions in the order in which they run: first those that read, then those that draw. Neighbours do not push each other out of the cache
-ORDER = """h264_yes even h264_refilled slice_blocks skipped_read inter_read part_read vector_choose difference cbp_read values_all sides_set edges_set
+ORDER = """h264_yes even h264_refilled slice_blocks skipped_read inter_read part_read vector_choose difference cbp_read chip_values_read chip_light_read chip_colour_read chip_parts_put values_all sides_set edges_set
  intra_kind modes_read light_dc_read h264_two_bytes ends batch_make inter_make part copy_new sideways_new copy_mix downwards_mix downwards_new middle
  two_clipped colour_part colour_down colour_across light_add add_4 add_dc add_8_all colour_add four_clipped block_clipped copy_16 copy_8 tile_store blocks_same copy_wide intra_make
  predict_large predict_small add_large smooth_row light_left light_up colour_left colour_up strong_left strong_up strong_colour memset add_8_few

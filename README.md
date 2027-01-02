@@ -10,7 +10,7 @@ Wired Apple CarPlay for the factory Media Nav head unit, over the normal USB cab
 
 ## What works
 
-- Picture and touch, at 20 pictures a second
+- Picture and touch, at 20 pictures a second. The video chip of the unit helps with the decoding
 - Music, directions, phone calls and Siri, through the speakers and the microphone of the car
 - The buttons on the steering wheel. **Mode** turns to the next page of CarPlay, or goes back to its home screen
 - Switching between CarPlay and the car's menu, and starting when you plug in the iPhone
@@ -36,10 +36,20 @@ Wired Apple CarPlay for the factory Media Nav head unit, over the normal USB cab
 | Reversing camera | 7.0.1 |
 | Upgrade program | 02.18.17222 |
 
+**Which Media Nav do I have?** Look under **Settings**, **System**, **System version**. There are three generations. They look alike, but are different units:
+
+| Generation | System version | Runs on | This project |
+|---|---|---|---|
+| 1, Media Nav | 4.1.0 or lower | Windows CE | No |
+| **2, Media Nav Evolution** | **5.x to 9.1.3** | **Windows CE** | **7.0.5 works. Other versions: not yet** |
+| 3, Media Nav Evolution 2 | 1.0.x | Linux | No, and not needed: it has CarPlay itself |
+
+This is what owners report, not information from the maker. A first generation unit that was converted to Evolution software can show a version such as 7.0.5.MD. That is not supported either.
+
 **Will it work on mine?**
 
 - **The same software version (7.0.5):** probably, also in other cars with this unit. It has not been tried.
-- **Another version, or a related unit** in another Renault, Dacia or Nissan: not without changes. The driver uses fixed places in the unit's USB software. The installer compares that software first, and changes nothing when it is another version.
+- **Another version of the second generation**, such as 9.1.3: not without changes. [You can help](docs/GET_NK_BIN.md) to add it. The driver uses fixed places in the unit's USB software. The installer compares that software first, and changes nothing when it is another version.
 - **A car with a reversing camera:** not tested with a real camera. CarPlay is made to step aside for it.
 
 ## How it works
